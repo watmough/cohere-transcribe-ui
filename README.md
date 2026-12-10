@@ -65,7 +65,7 @@ As an end-to-end test, `transcribe.py` was used on Erik Meijer's talk [*The AI C
 **Pipeline**
 
 1. **Transcribe** (Apple M4, MPS): `transcribe.py https://youtu.be/JCUUAS0cEDc --model full --language en` downloaded the audio with yt-dlp, split it into 17 windows of about 2 minutes, and transcribed it in **87 s (~23x realtime)**. The result was 4,790 words, with punctuation and word-level SRT timings.
-2. **Summarize** (Linux, AMD ROCm GPU): the `.txt` and `.srt` files were given to the Microsoft Freehand agent harness, running headless (`freehand -p "<task>"`) against **Qwen 3.8 27B** (Q4_K_M) served by Ollama with a 262K context. It asked for a summary, timestamped key points, explanations of the technical concepts, predictions kept separate from facts, quotes and takeaways. The run took about 6 minutes (20.5K context, 7.7K output tokens).
+2. **Summarize** (Linux, AMD ROCm GPU): the `.txt` and `.srt` files were given to the [Microsoft FreeHand](https://github.com/microsoft/FreeHand) agent harness, running headless (`freehand -p "<task>"`) against **Qwen 3.8 27B** (Q4_K_M) served by Ollama with a 262K context. It asked for a summary, timestamped key points, explanations of the technical concepts, predictions kept separate from facts, quotes and takeaways. The run took about 6 minutes (20.5K context, 7.7K output tokens).
 3. **Check**: the quotes and specific claims in the summary were checked against the transcript. All of them appear there. The model also correctly left out an ad that was spliced into the video.
 
 **Key points from the talk** (as summarized, with timestamps)
