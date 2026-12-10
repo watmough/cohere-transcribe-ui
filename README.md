@@ -46,6 +46,18 @@ Options:
 
 Language can be set or auto-detected; pick it explicitly for clips under about 4 seconds. *Verbatim* keeps fillers like "uh"; *Clean* removes them.
 
+## Command line: files and URLs
+
+`transcribe.py` transcribes a local file, or any URL [yt-dlp](https://github.com/yt-dlp/yt-dlp) understands (YouTube etc.), without the web UI:
+
+```bash
+brew install yt-dlp   # or: uv pip install yt-dlp
+.venv/bin/python transcribe.py https://youtu.be/VIDEO_ID --model full --language en -o transcripts/
+.venv/bin/python transcribe.py talk.mp4
+```
+
+It writes `NAME.txt` (one paragraph per window), `NAME.srt` (captions grouped by sentence and pause) and `NAME.json` (video metadata, per-window text and word timestamps). Long recordings are split into ~120 s windows (`--window`) at the quietest point near each boundary, so memory stays flat and progress is reported. Mode defaults to `clean` here. On an M4 Mac the Full model runs a 33-minute talk in about 90 s (~23x realtime).
+
 ## Using it from other devices
 
 Browsers only allow microphone access over HTTPS (or on localhost). With [Tailscale](https://tailscale.com/), you can serve it over HTTPS to your tailnet:
