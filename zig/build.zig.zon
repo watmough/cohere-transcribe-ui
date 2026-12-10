@@ -1,0 +1,13 @@
+.{
+    .name = .cohere_transcribe_server,
+    .version = "0.1.0",
+    .fingerprint = 0x8122d86597d6dca8,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .nanoattention = .{
+            .url = "git+https://github.com/simonw/nanoattention#d3516cd255f38c0d81038c769fe73002cc7506af",
+            .hash = "nanoattention-0.3.77-H38coP4RiQC_aRODzG5U-BzSPxRlaTVmPitHjwPV69Qc",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

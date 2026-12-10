@@ -1,0 +1,5 @@
+zig-out/
+.zig-cache/
+zig-pkg/
+hf/
+cohere-transcribe-2.0-nano-q8/
