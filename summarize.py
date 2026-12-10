@@ -1,7 +1,7 @@
 """Summarize a transcript from transcribe.py with a local LLM, and illustrate it with video frames.
 
     # Ollama on another machine, reached through an SSH tunnel that this script opens and closes:
-    python3 summarize.py transcripts/talk.json --video talk.mp4 --ssh framework-dev
+    python3 summarize.py transcripts/talk.json --video talk.mp4 --ssh gpu-box
 
     # Any OpenAI-compatible endpoint (Ollama, llama.cpp server, vLLM, LM Studio):
     python3 summarize.py transcripts/talk.json --api-base http://localhost:11434/v1 --model qwen3.8:27b
