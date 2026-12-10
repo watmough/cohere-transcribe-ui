@@ -58,6 +58,38 @@ brew install yt-dlp   # or: uv pip install yt-dlp
 
 It writes `NAME.txt` (one paragraph per window), `NAME.srt` (captions grouped by sentence and pause) and `NAME.json` (video metadata, per-window text and word timestamps). Long recordings are split into ~120 s windows (`--window`) at the quietest point near each boundary, so memory stays flat and progress is reported. Mode defaults to `clean` here. On an M4 Mac the Full model runs a 33-minute talk in about 90 s (~23x realtime).
 
+## Summarize with a local LLM (Qwen via Ollama)
+
+`summarize.py` turns a `transcribe.py` JSON into a Markdown report: a summary, timestamped key points, decisions, action items, open questions, quotes, the full transcript (collapsed), and, with `--video`, **screenshots of key moments embedded as base64 JPEGs**, so the `.md` is a single self-contained file. It uses only the standard library (plus numpy, if present, to pick the sharpest frame within a few seconds of each moment, which matters for handheld recordings).
+
+**One-time model setup**, on whichever machine has the GPU:
+
+```bash
+curl -fsSL https://ollama.com/install.sh | sh     # or the macOS app
+ollama pull qwen3.8:27b                            # ~17 GB, Q4_K_M; needs ~20 GB of GPU/unified memory
+# Make sure the context window is large enough for a long transcript (an hour of speech is ~15K tokens).
+# Recent Ollama sizes it from available VRAM; `ollama ps` shows the CONTEXT. To force it:
+sudo systemctl edit ollama   # add: [Service]  Environment="OLLAMA_CONTEXT_LENGTH=65536"
+```
+
+**Transcribe and summarize a video:**
+
+```bash
+.venv/bin/python transcribe.py meeting.mov --model full -o transcripts/
+.venv/bin/python summarize.py transcripts/meeting.json --video meeting.mov --ssh gpu-box \
+    --context "Weekly product meeting about X" \
+    --glossary "Petrel (heard as 'Patrol'), SEG-Y, Alice, Bob"
+# -> meeting.md (next to the video) and meeting.summary.json
+```
+
+- `--ssh HOST` opens an SSH tunnel to Ollama on `HOST` (which only listens on localhost by default) for the length of the run. Leave it off if the model runs locally.
+- `--api-base`, `--model` (or `SUMMARY_API_BASE`, `SUMMARY_MODEL`) point it at any OpenAI-compatible server: Ollama, llama.cpp `llama-server`, vLLM, LM Studio. `--api-key-env` names an env var holding a key, if one is needed.
+- `--glossary` is the most useful option. Speech recognition mangles product names, people and jargon, and listing them (optionally with how they were mis-heard) lets the model correct them in its own wording. Quotes stay verbatim.
+- `--context` says what the recording is; `--moments N` sets the number of screenshots; `--width` sets their size; `--no-transcript` leaves out the transcript.
+- `--from-json` re-renders the report from the saved `NAME.summary.json` without calling the model, e.g. after changing `--width` or `--no-transcript`.
+
+On an AMD Ryzen AI Max (Strix Halo) box, Qwen 3.8 27B takes about 2-3 minutes to summarize a 20-minute meeting (~6K prompt tokens, ~4K output tokens including reasoning).
+
 ## Worked example: transcribe a talk, summarize it with a local LLM
 
 As an end-to-end test, `transcribe.py` was used on Erik Meijer's talk [*The AI Chop Shop: Everything You Ship Will Be Stolen*](https://youtu.be/JCUUAS0cEDc) (AI Native Dev, 33 min), and the transcript was then summarized entirely locally.

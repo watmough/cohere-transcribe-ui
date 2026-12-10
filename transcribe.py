@@ -48,7 +48,7 @@ def download(url: str, dest: pathlib.Path) -> tuple[pathlib.Path, dict]:
 def decode_file(path: pathlib.Path) -> np.ndarray:
     """Decode a file on disk to 16 kHz mono float32 (avoids reading it all into a pipe)."""
     proc = subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path),
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(path), "-map", "0:a:0",
          "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"],
         capture_output=True,
     )
