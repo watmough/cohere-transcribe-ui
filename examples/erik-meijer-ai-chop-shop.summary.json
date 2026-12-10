@@ -1,0 +1,147 @@
+{
+ "title": "The AI Chop Shop: Everything You Ship Will Be Stolen",
+ "kind": "talk",
+ "participants": [
+  "Erik Meijer"
+ ],
+ "summary": "Erik Meijer, speaking at AI Native Dev in Brooklyn, argues that AI will make all software hyper-personalized and cheap, rendering generic applications obsolete. He proposes using partial evaluation and the three Futamura projections to 'chop up' existing software, strip away all dependencies, and generate bespoke applications. He contends that IP protection is becoming irrelevant because patents and copyright require human authors, so AI-generated code is legally free to copy. Meijer demonstrates how LLMs already function as partial evaluators, enabling recursive self-improvement where a model rewrites another model's weights and architecture. He cites the MIT paper 'Sparks of Weight Space Programming' as academic validation of his ideas and predicts that by January 2027 a startup will announce a system using partial evaluation and Futamura projections for recursive self-improvement. His closing message: software is free, you are too stupid to write it, and that is an opportunity, not a threat.",
+ "key_points": [
+  {
+   "time": "00:50",
+   "point": "After leaving Meta in 2023, Meijer pitched a startup based on hyper-personalized software using partial evaluation and Futamura projections, but was laughed out of every room."
+  },
+  {
+   "time": "02:03",
+   "point": "Three months after giving away his idea of using formal methods to verify AI-generated software, Anthropic adopted the same approach and startups in the space raised $75 million."
+  },
+  {
+   "time": "03:50",
+   "point": "Claude Cowork resembles his 2023 vision of personalized software, but Meijer argues it is more about orchestrating existing tools than truly specializing them."
+  },
+  {
+   "time": "06:08",
+   "point": "AI and robotics will enable a 'second industrial revolution' where everything becomes custom and cheap, unlike the first industrial revolution which made things cheap but generic."
+  },
+  {
+   "time": "07:47",
+   "point": "The Postgres 19 delay is caused by bugs in human-written code that AI is now finding, not by AI itself; Meijer argues AI writes better code than 99.99% of human developers."
+  },
+  {
+   "time": "09:43",
+   "point": "The safest code is the code you never run; partial evaluation lets you statically link all dependencies into a bespoke application and eliminate 90% of bug-ridden library code."
+  },
+  {
+   "time": "10:09",
+   "point": "Open source is no longer valuable because code is now cheap to generate; there is no need to reuse someone else's code when you can rewrite it from scratch."
+  },
+  {
+   "time": "11:33",
+   "point": "Tokens scale but humans don't; companies should replace human developers with AI tokens because that is what actually scales."
+  },
+  {
+   "time": "17:01",
+   "point": "Patents require human inventors and copyright requires human authors, so AI-generated code cannot be protected; once AI is in the loop, the code is legally free."
+  },
+  {
+   "time": "19:23",
+   "point": "The three Futamura projections are 'the most beautiful computer science ever' and provide a mathematically sound framework for recursive self-improvement."
+  },
+  {
+   "time": "28:09",
+   "point": "An LLM is simultaneously an interpreter (prompt + input → output) and a partial evaluator (it can specialize code), meaning it can be fed to itself to produce a compiler generator."
+  },
+  {
+   "time": "31:56",
+   "point": "Meijer predicts that by January 2027 a startup will announce a system using partial evaluation and Futamura projections to achieve recursive self-improvement."
+  }
+ ],
+ "decisions": [],
+ "action_items": [
+  {
+   "owner": null,
+   "item": "Ask Claude to partially evaluate and remove React (or other) dependencies from your application, re-implementing only the needed pieces inline."
+  },
+  {
+   "owner": null,
+   "item": "Try the MNIST partial evaluation exercise: ask Claude to specialize a digit-recognition neural net to only recognize digits 0–4, hacking the weights and architecture."
+  },
+  {
+   "owner": null,
+   "item": "Read the MIT paper 'Sparks of Weight Space Programming' on LLMs hacking weights."
+  }
+ ],
+ "open_questions": [
+  "Are we legally allowed to rewrite and redistribute existing software using AI, given that patents and copyright require human authors?",
+  "How does Anthropic implement recursive self-improvement, and is partial evaluation the mechanism?",
+  "Can partial evaluation be reliably applied to very large, real-world codebases (e.g., a full database engine) rather than just toy examples?"
+ ],
+ "key_moments": [
+  {
+   "time": "02:48",
+   "title": "Original 2023 pitch deck",
+   "description": "Meijer shows a slide from his original startup pitch deck, acknowledging it 'looks like crap,' illustrating the generic-to-personalized software vision he was trying to sell."
+  },
+  {
+   "time": "04:47",
+   "title": "Custom vs. generic, expensive vs. cheap graph",
+   "description": "A graph showing the historical shift from custom/expensive (pre-industrial) to generic/cheap (industrial revolution) to marketing-driven fake exclusivity, with AI predicted to bring custom and cheap together."
+  },
+  {
+   "time": "07:47",
+   "title": "Postgres 19 delay headline",
+   "description": "A screenshot of a headline reading 'Postgres 19 is late and it's AI's fault,' which Meijer uses to argue the real problem is human-written bugs that AI is now exposing."
+  },
+  {
+   "time": "10:09",
+   "title": "'Open source is useless'",
+   "description": "A bold slide declaring open source is no longer valuable because code generation is now cheap; the era of reusing others' code is over."
+  },
+  {
+   "time": "21:08",
+   "title": "Partial evaluation function example",
+   "description": "A concrete two-parameter function is shown, and Meijer prompts Claude to partially evaluate it for n=5, producing a specialized program with the constant hardwired in and the dependency removed."
+  },
+  {
+   "time": "26:50",
+   "title": "Futamura projections diagram",
+   "description": "The three projections are laid out: partial evaluator + interpreter → compiler; partial evaluator + partial evaluator → compiler generator. Meijer calls it the pinnacle of computer science."
+  },
+  {
+   "time": "29:16",
+   "title": "MNIST neural net specialization",
+   "description": "Meijer demonstrates asking Claude to partially evaluate an MNIST digit-recognition network so it only recognizes digits 0–4, with the model hacking the weights and architecture to produce a smaller specialized net."
+  },
+  {
+   "time": "31:56",
+   "title": "January 2027 prediction",
+   "description": "The final slide shows a date—January 2027—predicting a startup announcement using partial evaluation and Futamura projections for recursive self-improvement, with Meijer claiming to be 'a messenger from the future.'"
+  }
+ ],
+ "quotes": [
+  {
+   "time": "09:43",
+   "text": "The safest code is the code that you never run."
+  },
+  {
+   "time": "10:09",
+   "text": "Open source is useless."
+  },
+  {
+   "time": "11:33",
+   "text": "Tokens scale, but humans don't."
+  },
+  {
+   "time": "18:32",
+   "text": "If your business requires lawyers to win, you've already lost."
+  },
+  {
+   "time": "19:23",
+   "text": "This is the most beautiful computer science ever."
+  },
+  {
+   "time": "32:25",
+   "text": "You're too stupid to write it. Don't get depressed."
+  }
+ ],
+ "_model": "qwen3.8:27b"
+}

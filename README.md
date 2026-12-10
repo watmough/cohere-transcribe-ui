@@ -92,13 +92,24 @@ On an AMD Ryzen AI Max (Strix Halo) box, Qwen 3.8 27B takes about 2-3 minutes to
 
 ## Worked example: transcribe a talk, summarize it with a local LLM
 
-As an end-to-end test, `transcribe.py` was used on Erik Meijer's talk [*The AI Chop Shop: Everything You Ship Will Be Stolen*](https://youtu.be/JCUUAS0cEDc) (AI Native Dev, 33 min), and the transcript was then summarized entirely locally.
+As an end-to-end test, the two scripts were run on Erik Meijer's talk [*The AI Chop Shop: Everything You Ship Will Be Stolen*](https://youtu.be/JCUUAS0cEDc) (AI Native Dev, 33 min). Transcription and summary both ran locally. The result is **[examples/erik-meijer-ai-chop-shop.md](examples/erik-meijer-ai-chop-shop.md)**: a summary, timestamped key points, follow-ups, open questions and quotes, plus 8 slide screenshots embedded in the file.
+
+```bash
+.venv/bin/python transcribe.py https://youtu.be/JCUUAS0cEDc --model full --language en -o transcripts/
+yt-dlp -f "bv*[height<=720][ext=mp4]+ba[ext=m4a]" -o talk.mp4 https://youtu.be/JCUUAS0cEDc   # only for screenshots
+.venv/bin/python summarize.py transcripts/JCUUAS0cEDc.json --video talk.mp4 --ssh gpu-box \
+    -o examples/erik-meijer-ai-chop-shop.md --width 800 --no-transcript \
+    --context "Conference talk by Erik Meijer at AI Native Dev. The video shows the speaker and his slides." \
+    --glossary "Erik Meijer, Futamura projections, partial evaluation, GraalVM, Truffle, Anthropic, Claude Cowork, Postgres, MNIST"
+```
 
 **Pipeline**
 
-1. **Transcribe** (Apple M4, MPS): `transcribe.py https://youtu.be/JCUUAS0cEDc --model full --language en` downloaded the audio with yt-dlp, split it into 17 windows of about 2 minutes, and transcribed it in **87 s (~23x realtime)**. The result was 4,790 words, with punctuation and word-level SRT timings.
-2. **Summarize** (Linux, AMD ROCm GPU): the `.txt` and `.srt` files were given to the [Microsoft FreeHand](https://github.com/microsoft/FreeHand) agent harness, running headless (`freehand -p "<task>"`) against **Qwen 3.8 27B** (Q4_K_M) served by Ollama with a 262K context. It asked for a summary, timestamped key points, explanations of the technical concepts, predictions kept separate from facts, quotes and takeaways. The run took about 6 minutes (20.5K context, 7.7K output tokens).
-3. **Check**: the quotes and specific claims in the summary were checked against the transcript. All of them appear there. The model also correctly left out an ad that was spliced into the video.
+1. **Transcribe** (Apple M4, MPS): `transcribe.py` downloaded the audio with yt-dlp, split it into 17 windows of about 2 minutes, and transcribed it in **87 s (~23x realtime)**. The result was 4,790 words, with punctuation and word-level SRT timings.
+2. **Summarize** (Linux, AMD Ryzen AI Max / ROCm): `summarize.py` sent the timestamped transcript through an SSH tunnel to **Qwen 3.8 27B** (Q4_K_M) served by Ollama. It asked for structured JSON, and for each key moment it took the sharpest frame within a few seconds of the chosen time. The run took **148 s** (9.7K prompt tokens, 3.3K output tokens). The screenshots land on the slides being discussed, e.g. the "Postgres 19 is late" headline and the second Futamura projection, `compiler = mix(mix, interpreter)`.
+3. **Check**: the quotes and specific claims were checked against the transcript, and all of them appear there. The model also left out an ad that was spliced into the video.
+
+An earlier version of this example used the [Microsoft FreeHand](https://github.com/microsoft/FreeHand) agent harness (`freehand -p "<task>"`) with the same model. It also worked well (about 6 min, with a longer free-form write-up), but `summarize.py` calls the model directly so that it gets structured output it can pair with screenshots.
 
 **Key points from the talk** (as summarized, with timestamps)
 
