@@ -85,6 +85,7 @@ sudo systemctl edit ollama   # add: [Service]  Environment="OLLAMA_CONTEXT_LENGT
 - `--ssh HOST` opens an SSH tunnel to Ollama on `HOST` (which only listens on localhost by default) for the length of the run. Leave it off if the model runs locally.
 - `--api-base`, `--model` (or `SUMMARY_API_BASE`, `SUMMARY_MODEL`) point it at any OpenAI-compatible server: Ollama, llama.cpp `llama-server`, vLLM, LM Studio. `--api-key-env` names an env var holding a key, if one is needed.
 - `--glossary` is the most useful option. Speech recognition mangles product names, people and jargon, and listing them (optionally with how they were mis-heard) lets the model correct them in its own wording. Quotes stay verbatim.
+- `--image-dir DIR` writes the screenshots as JPEG files in `DIR` (relative to the report) and links them instead of embedding base64. Use it for reports that will be viewed on GitHub, which strips `data:` images when it renders Markdown. Embedded base64 (the default) suits a single file to keep or share locally, and renders in VS Code, Obsidian, Typora and browsers.
 - `--context` says what the recording is; `--moments N` sets the number of screenshots; `--width` sets their size; `--no-transcript` leaves out the transcript.
 - `--from-json` re-renders the report from the saved `NAME.summary.json` without calling the model, e.g. after changing `--width` or `--no-transcript`.
 
@@ -92,13 +93,13 @@ On an AMD Ryzen AI Max (Strix Halo) box, Qwen 3.8 27B takes about 2-3 minutes to
 
 ## Worked example: transcribe a talk, summarize it with a local LLM
 
-As an end-to-end test, the two scripts were run on Erik Meijer's talk [*The AI Chop Shop: Everything You Ship Will Be Stolen*](https://youtu.be/JCUUAS0cEDc) (AI Native Dev, 33 min). Transcription and summary both ran locally. The result is **[examples/erik-meijer-ai-chop-shop.md](examples/erik-meijer-ai-chop-shop.md)**: a summary, timestamped key points, follow-ups, open questions and quotes, plus 8 slide screenshots embedded in the file.
+As an end-to-end test, the two scripts were run on Erik Meijer's talk [*The AI Chop Shop: Everything You Ship Will Be Stolen*](https://youtu.be/JCUUAS0cEDc) (AI Native Dev, 33 min). Transcription and summary both ran locally. The result is **[examples/erik-meijer-ai-chop-shop.md](examples/erik-meijer-ai-chop-shop.md)**: a summary, timestamped key points, follow-ups, open questions and quotes, plus 8 slide screenshots (stored as JPEGs in `examples/erik-meijer-ai-chop-shop/`, because GitHub won't display base64-embedded images).
 
 ```bash
 .venv/bin/python transcribe.py https://youtu.be/JCUUAS0cEDc --model full --language en -o transcripts/
 yt-dlp -f "bv*[height<=720][ext=mp4]+ba[ext=m4a]" -o talk.mp4 https://youtu.be/JCUUAS0cEDc   # only for screenshots
 .venv/bin/python summarize.py transcripts/JCUUAS0cEDc.json --video talk.mp4 --ssh gpu-box \
-    -o examples/erik-meijer-ai-chop-shop.md --width 800 --no-transcript \
+    -o examples/erik-meijer-ai-chop-shop.md --image-dir erik-meijer-ai-chop-shop --width 800 --no-transcript \
     --context "Conference talk by Erik Meijer at AI Native Dev. The video shows the speaker and his slides." \
     --glossary "Erik Meijer, Futamura projections, partial evaluation, GraalVM, Truffle, Anthropic, Claude Cowork, Postgres, MNIST"
 ```

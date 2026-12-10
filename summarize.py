@@ -8,7 +8,9 @@
 
 Writes a Markdown report (default: next to the video, or next to the transcript) with a summary,
 timestamped key points, decisions, action items and, with --video, screenshots of key moments
-embedded as base64 JPEGs so the file is self-contained. The model's structured answer is saved as
+embedded as base64 JPEGs so the file is self-contained. GitHub strips base64 images when it renders
+Markdown, so for a file that will be viewed there, pass --image-dir to write the screenshots as JPEG
+files next to the report and link them by relative path instead. The model's structured answer is saved as
 NAME.summary.json; pass --from-json to re-render the report without calling the model again.
 
 Only the standard library is needed; numpy (used to pick the sharpest frame) is optional.
@@ -194,7 +196,7 @@ def render(s: dict, transcript: dict, images: dict, include_transcript: bool, li
         for i, m in enumerate(s["key_moments"]):
             md += [f"### [{m['time']}] {m['title']}", "", m.get("description", ""), ""]
             if i in images:
-                md += [f"![{m['title']}](data:image/jpeg;base64,{images[i]})", ""]
+                md += [f"![{m['title']}]({images[i]})", ""]
     if s.get("quotes"):
         md += ["## Quotes", ""] + [f"> **[{q['time']}]** “{q['text']}”" + "\n" for q in s["quotes"]]
     if include_transcript:
@@ -219,6 +221,9 @@ def main():
     p.add_argument("--glossary", help="comma-separated names/terms the speech recognizer may have mis-heard")
     p.add_argument("--moments", type=int, default=8, help="number of key moments to illustrate (default: 8)")
     p.add_argument("--width", type=int, default=1024, help="screenshot width in pixels (default: 1024)")
+    p.add_argument("--image-dir", metavar="DIR",
+                   help="write screenshots as JPEG files in DIR (relative to the report) and link them, "
+                        "instead of embedding base64; needed for GitHub, which strips base64 images")
     p.add_argument("--no-transcript", action="store_true", help="don't append the full transcript")
     p.add_argument("--from-json", action="store_true",
                    help="re-render from the saved NAME.summary.json instead of calling the model")
@@ -272,7 +277,14 @@ def main():
         for i, m in enumerate(summary.get("key_moments", [])):
             try:
                 t = best_frame_time(video, parse_time(m["time"]), duration)
-                images[i] = base64.b64encode(grab(video, t, args.width)).decode()
+                jpeg = grab(video, t, args.width)
+                if args.image_dir:
+                    name = f"{i + 1:02}-{fmt_time(parse_time(m['time'])).replace(':', '-')}.jpg"
+                    (out.parent / args.image_dir).mkdir(parents=True, exist_ok=True)
+                    (out.parent / args.image_dir / name).write_bytes(jpeg)
+                    images[i] = f"{pathlib.PurePosixPath(args.image_dir) / name}".replace(" ", "%20")
+                else:
+                    images[i] = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
                 print(f"  screenshot {i + 1}: {m['time']} -> {fmt_time(t)}", file=sys.stderr)
             except (subprocess.CalledProcessError, ValueError, KeyError) as e:
                 print(f"  skipped screenshot for {m.get('time')}: {e}", file=sys.stderr)
