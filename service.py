@@ -24,6 +24,7 @@ import os
 import pathlib
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -39,8 +40,11 @@ from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
-from starlette.routing import Route
+from starlette.concurrency import run_in_threadpool
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
+import contentcheck
 import summarize
 
 HERE = pathlib.Path(__file__).parent
@@ -69,10 +73,21 @@ KEEP_MEDIA = env("SUMMARIZER_KEEP_MEDIA", "0") == "1"
 YTDLP_COOKIES = env("SUMMARIZER_YTDLP_COOKIES")      # optional cookies.txt for sites that need sign-in
 YTDLP_JS = env("SUMMARIZER_YTDLP_JS_RUNTIME")        # deno/node/bun for YouTube; default: first found
 MAX_UPLOAD = float(env("SUMMARIZER_MAX_UPLOAD_MB", "4096")) * 1024 * 1024   # largest file upload
+# Upload pre-check: the browser hashes the file and samples frames at times the server picks; the
+# server classifies them and issues a signed, single-use ticket bound to the file's hash and size.
+# After the upload the server checks the real file again (see check_upload).
+PRECHECK = env("SUMMARIZER_UPLOAD_PRECHECK", "1") == "1"
+NSFW_MODEL = env("SUMMARIZER_NSFW_MODEL", "Falconsai/nsfw_image_detection")
+NSFW_LABELS = {x.strip().lower() for x in env("SUMMARIZER_NSFW_LABELS", "nsfw,porn,hentai").split(",") if x.strip()}
+NSFW_THRESHOLD = float(env("SUMMARIZER_NSFW_THRESHOLD", "0.8"))
+NSFW_MIN_FRAMES = int(env("SUMMARIZER_NSFW_MIN_FRAMES", "2"))    # frames over the threshold to reject
+SIGNING_KEY = (env("SUMMARIZER_SIGNING_KEY") or secrets.token_hex(32)).encode()   # default: per process
+TICKET_SECONDS = 15 * 60
 MAX_TEXT = 150_000                                   # characters of page/selection text sent to the model
 JOBS = DATA / "jobs"
 JOB_ID = re.compile(r"^[0-9a-f]{12}$")
 AUTH_COOKIE = "ms_auth"
+SID_COOKIE = "ms_sid"
 
 
 # --------------------------------------------------------------------------- jobs
@@ -321,12 +336,68 @@ def transcribe_and_summarize(job: dict, media: pathlib.Path, source: str, meta: 
                   ["transcript.json", "transcript.srt", "transcript.txt"])
 
 
+def check_upload(job: dict, media: pathlib.Path):
+    """The authoritative content check, on the bytes that were uploaded.
+
+    1. Frames at the times the browser sampled must match what it sent (perceptual hash), so a
+       harmless decoy can't stand in for the real file.
+    2. Frames at random times the browser never saw are classified along with them."""
+    pre = job["input"].get("precheck") or {}
+    store.update(job, stage="Checking the upload", progress=0.15)
+    try:
+        info = contentcheck.probe(media)
+    except Exception as e:
+        raise JobError("The server couldn't open that file to check it.", "content_unreadable", str(e))
+    if not info["video"]:
+        if pre.get("hashes"):
+            raise JobError("The uploaded file doesn't match the one that was checked.", "mismatch")
+        store.update(job, stage="Upload check: audio only, no frames to check")
+        return
+    duration = info["duration"] or 1.0
+    rng = secrets.SystemRandom()
+    claimed = [float(x) for x in pre.get("times") or []]
+    extra = sorted(round(rng.uniform(0, max(duration - 0.1, 0.01)), 2)
+                   for _ in range(min(48, max(16, int(duration / 30)))))
+    try:
+        imgs = contentcheck.frames_at(media, claimed + extra)
+    except Exception as e:
+        raise JobError("The server couldn't decode the video to check it, so it can't be accepted.",
+                       "content_unreadable", str(e))
+    if claimed:
+        dists = [contentcheck.best_distance(int(h), im) for h, im in zip(pre["hashes"], imgs)]
+        # Measured: Chrome's frames vs the server's differ by 0-4 bits (of 64); frames from elsewhere
+        # in the same talk, with the same stage and slide style, differ by 8-26.
+        matched = sum(x <= 6 for x in dists)
+        store.update(job, stage=f"Upload check: {matched}/{len(dists)} sampled frames match the browser's")
+        print(json.dumps({"audit": "upload_frames_compared", "job": job["id"], "sha256": pre.get("sha256"),
+                          "distances": dists}), file=sys.stderr, flush=True)
+        if matched < 0.8 * len(dists):
+            print(json.dumps({"audit": "upload_mismatch", "job": job["id"], "sha256": pre.get("sha256"),
+                              "distances": dists}), file=sys.stderr, flush=True)
+            raise JobError("The uploaded file doesn't match the one that was checked.", "mismatch")
+    sc = contentcheck.scores(imgs, NSFW_MODEL, NSFW_LABELS)
+    if flagged(sc):
+        print(json.dumps({"audit": "upload_rejected", "job": job["id"], "sha256": pre.get("sha256"),
+                          "frames": len(sc), "over": sum(s >= NSFW_THRESHOLD for s in sc),
+                          "max": round(max(sc), 3)}), file=sys.stderr, flush=True)
+        raise JobError("This video appears to contain sexual content, which isn't allowed here. The file "
+                       "has been deleted.", "content")
+    store.update(job, stage=f"Upload check passed ({len(sc)} frames, highest score {max(sc):.2f})")
+
+
 def run_upload(job: dict):
     d = store.dir(job["id"])
     inp = job["input"]
     media = d / inp["upload"]
     if not media.is_file():
         raise JobError("The uploaded file is no longer on the server. Please upload it again.", "upload_missing")
+    if PRECHECK:
+        try:
+            check_upload(job, media)
+        except JobError as e:
+            if e.kind in ("content", "mismatch", "content_unreadable"):
+                media.unlink(missing_ok=True)     # never keep or process a file that failed the check
+            raise
     if not inp.get("context") and inp.get("title"):
         inp["auto_context"] = f"Title: {inp['title']}."
     meta = {"title": inp.get("title") or inp.get("upload_name")}
@@ -447,7 +518,10 @@ def worker():
         with store.lock:
             job = store.jobs.get(job_id)      # the live object: the worker owns it while running
         if job and job["status"] == "queued":
-            process(job)
+            try:
+                process(job)
+            except Exception:          # e.g. the job's folder vanished: never let the worker die
+                traceback.print_exc()
 
 
 def janitor():
@@ -575,6 +649,9 @@ class Guard(BaseHTTPMiddleware):
         else:
             resp = RedirectResponse("/login?next=" + urllib.parse.quote(path + (
                 f"?{request.url.query}" if request.url.query else "")), status_code=303)
+        if not request.cookies.get(SID_COOKIE) and isinstance(resp, (HTMLResponse, RedirectResponse)):
+            resp.set_cookie(SID_COOKIE, secrets.token_urlsafe(18), max_age=400 * 86400, httponly=True,
+                            samesite="lax", secure=request.url.scheme == "https")
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
@@ -607,20 +684,91 @@ def upload_zone(prompt: str = "Drop a video or audio file here, or click to choo
     return (f"<label class=drop id=upzone>📁 <b>{html.escape(prompt)}</b><br><span class=muted>Video gives "
             "you screenshots too; audio only is smaller and quicker to upload.</span>"
             "<input type=file id=upfile accept='video/*,audio/*,.mkv,.mov,.m4a,.opus,.flac' hidden></label>"
-            "<progress id=upbar max=1 value=0 style='display:none'></progress><p id=upmsg class=muted></p>")
+            "<progress id=upbar max=1 value=0 style='display:none'></progress><p id=upmsg class=muted></p>"
+            + ("<script src='/static/hash-wasm/index.umd.js'></script>" if PRECHECK else ""))
 
 
 # Sends the file as the raw request body (no multipart, no temp files) with its details in a header.
 # The custom header also means another site can't make the browser send an upload here.
+# With PRECHECK on it first hashes the file (hash-wasm, streaming: crypto.subtle needs HTTPS and
+# reads whole files into memory), samples frames at the times the server asks for, and gets a ticket.
+PRECHECK_JS = """
+async function sha256File(file, progress) {
+  const h = await hashwasm.createSHA256(); h.init();
+  const step = 8 << 20;
+  for (let o = 0; o < file.size; o += step) {
+    h.update(new Uint8Array(await file.slice(o, o + step).arrayBuffer()));
+    progress(Math.min(1, (o + step) / file.size));
+  }
+  return h.digest('hex');
+}
+function openMedia(file) {
+  return new Promise(resolve => {
+    const v = document.createElement('video');
+    v.muted = true; v.preload = 'auto'; v.playsInline = true;
+    const done = r => { clearTimeout(timer); resolve(r); };
+    const timer = setTimeout(() => done({undecodable: true}), 20000);
+    v.onloadeddata = () => done({v, duration: isFinite(v.duration) ? v.duration : 0, video: v.videoWidth > 0});
+    v.onerror = () => done({undecodable: true});
+    v.src = URL.createObjectURL(file);
+  });
+}
+function grabFrame(v, t, width) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('seek timed out')), 15000);
+    v.onseeked = () => {
+      clearTimeout(timer);
+      const c = document.createElement('canvas');
+      c.width = width; c.height = Math.max(1, Math.round(v.videoHeight * width / v.videoWidth));
+      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+      resolve(c.toDataURL('image/jpeg', 0.85).split(',')[1]);
+    };
+    v.currentTime = t;
+  });
+}
+async function precheck(file, say) {
+  const post = async (url, body) => {
+    const r = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('Check failed (error ' + r.status + ')'));
+    return j;
+  };
+  const sha256 = await sha256File(file, f => say('Checking the file: reading ' + Math.round(100 * f) + '%'));
+  say('Checking the file: opening it');
+  const m = await openMedia(file);
+  const ch = await post('/api/precheck', {sha256, size: file.size, name: file.name,
+                                          duration: m.duration || 0, video: !!m.video});
+  const frames = [];
+  if (m.video && ch.times.length) {
+    try {
+      for (const t of ch.times) {
+        say('Checking the file: frame ' + (frames.length + 1) + ' of ' + ch.times.length);
+        frames.push(await grabFrame(m.v, t, ch.width));
+      }
+    } catch (e) { frames.length = 0; }       // the server checks the whole file after upload anyway
+  }
+  if (m.v) URL.revokeObjectURL(m.v.src);
+  say('Checking the file: sending ' + frames.length + ' sample frames');
+  return (await post('/api/precheck/' + ch.challenge + '/frames', {frames})).ticket;
+}
+"""
+
 UPLOAD_JS = """
 function setupUpload(endpoint, meta) {
   const zone = document.getElementById('upzone'), input = document.getElementById('upfile'),
         bar = document.getElementById('upbar'), msg = document.getElementById('upmsg');
   const fail = text => { msg.className = 'bad'; msg.textContent = text; bar.style.display = 'none'; };
-  const send = file => {
+  const send = async file => {
     if (!file) return;
+    bar.style.display = 'none'; msg.className = 'muted';
+    let ticket = null;
+    if (window.PRECHECK) {
+      try { ticket = await precheck(file, text => { msg.textContent = text; }); }
+      catch (e) { return fail(e.message); }
+    }
     const x = new XMLHttpRequest();
     x.open('POST', endpoint);
+    if (ticket) x.setRequestHeader('X-Upload-Ticket', ticket);
     x.setRequestHeader('Content-Type', 'application/octet-stream');
     x.setRequestHeader('X-Summarizer-Upload',
                        encodeURIComponent(JSON.stringify(Object.assign({name: file.name}, meta ? meta() : {}))));
@@ -640,7 +788,7 @@ function setupUpload(endpoint, meta) {
     x.onerror = () => fail('Upload failed: the connection to the server dropped.');
     x.send(file);
   };
-  input.onchange = () => send(input.files[0]);
+  input.onchange = () => { send(input.files[0]); input.value = ''; };
   zone.ondragover = e => { e.preventDefault(); zone.classList.add('over'); };
   zone.ondragleave = () => zone.classList.remove('over');
   zone.ondrop = e => { e.preventDefault(); zone.classList.remove('over'); send(e.dataTransfer.files[0]); };
@@ -654,7 +802,13 @@ def copy_cmd(cmd: str) -> str:
             "this.textContent='Copied'\">Copy</button></div>")
 
 
-FALLBACK_KINDS = ("blocked", "signin", "geo", "unsupported", "download", "decode", "upload_missing")
+def upload_js() -> str:
+    return f"window.PRECHECK = {'true' if PRECHECK else 'false'};\n" + PRECHECK_JS + UPLOAD_JS
+
+
+FALLBACK_KINDS = ("blocked", "signin", "geo", "unsupported", "download", "decode", "upload_missing",
+                  "mismatch", "content_unreadable")
+NO_RETRY_KINDS = ("content",)
 
 
 def fallback_panel(job: dict) -> str:
@@ -728,7 +882,7 @@ document.getElementById('f').onsubmit = async e => {{
   const j = await r.json();
   if (r.ok) location.href = '/jobs/' + j.id; else document.getElementById('err').textContent = j.error;
 }};
-{UPLOAD_JS}
+{upload_js()}
 setupUpload('/api/upload', () => {{
   const v = id => document.getElementById(id).value.trim();
   return {{url: v('u'), context: v('c'), glossary: v('g')}};
@@ -787,7 +941,7 @@ async def submit(request: Request):
 <p id=why></p><p id=hint class=muted></p>{upload_zone()}
 <p class=muted>Or <a href="/">paste a link or some text</a> instead.</p></div>
 <script>
-{UPLOAD_JS}
+{upload_js()}
 let d = {{}};
 const showUpload = why => {{
   document.getElementById('sending').style.display = 'none';
@@ -847,6 +1001,169 @@ async def api_create(request: Request):
     return JSONResponse({"id": job["id"], "url": f"{base_url(request)}/jobs/{job['id']}"}, status_code=201)
 
 
+def session_of(request: Request) -> str:
+    sid = request.cookies.get(SID_COOKIE)
+    if sid:
+        return "sid:" + hashlib.sha256(sid.encode()).hexdigest()[:24]
+    return "bearer"            # API clients without a browser session
+
+
+class Prechecks:
+    """Challenges and tickets live in memory: a restart simply means checking the file again."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.challenges: dict[str, dict] = {}
+        self.tickets: dict[str, dict] = {}
+        self.recent: dict[str, list[float]] = {}
+
+    def prune(self):
+        now = time.time()
+        for d in (self.challenges, self.tickets):
+            for k in [k for k, v in d.items() if v["exp"] < now]:
+                d.pop(k, None)
+
+    def allow(self, session: str, per_hour: int = 60) -> bool:
+        now = time.time()
+        with self.lock:
+            hits = [t for t in self.recent.get(session, []) if t > now - 3600]
+            if len(hits) >= per_hour:
+                return False
+            self.recent[session] = hits + [now]
+            return True
+
+
+prechecks = Prechecks()
+
+
+def sign(payload: dict) -> str:
+    body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
+    return body + "." + hmac.new(SIGNING_KEY, body.encode(), hashlib.sha256).hexdigest()
+
+
+def unsign(token: str) -> dict:
+    body, _, sig = token.partition(".")
+    if not hmac.compare_digest(sig, hmac.new(SIGNING_KEY, body.encode(), hashlib.sha256).hexdigest()):
+        raise PermissionError("The upload ticket isn't valid. Please choose the file again.")
+    return json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+
+
+def audit(event: str, request: Request, **kw):
+    """One line per pre-check decision in the service log (journalctl), for review."""
+    print(json.dumps({"audit": event, "t": time.strftime("%Y-%m-%dT%H:%M:%S"), "session": session_of(request),
+                      "ip": request.client.host if request.client else None, **kw}), file=sys.stderr, flush=True)
+
+
+def flagged(frame_scores: list[float]) -> bool:
+    over = sum(s >= NSFW_THRESHOLD for s in frame_scores)
+    return over >= min(NSFW_MIN_FRAMES, len(frame_scores)) and over > 0
+
+
+async def read_json(request: Request, limit: int) -> dict:
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > limit:
+            raise ValueError("Request too large.")
+    return json.loads(body or b"{}")
+
+
+async def api_precheck(request: Request):
+    """Step 1: the browser describes the file; the server picks the frame times to sample."""
+    if not PRECHECK:
+        return JSONResponse({"precheck": False})
+    try:
+        d = await read_json(request, 10_000)
+        sha, size = str(d.get("sha256", "")).lower(), int(d.get("size") or 0)
+        duration = float(d.get("duration") or 0)
+        video = bool(d.get("video")) and duration > 0
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return JSONResponse({"error": "bad request"}, status_code=400)
+    if not re.fullmatch(r"[0-9a-f]{64}", sha) or not 0 < size <= MAX_UPLOAD:
+        return JSONResponse({"error": f"That file is empty or too big (limit {MAX_UPLOAD / 1048576:,.0f} MB)."},
+                            status_code=400)
+    if duration > MAX_MINUTES * 60:
+        return JSONResponse({"error": f"Too long: {duration / 60:.0f} min (limit {MAX_MINUTES:.0f} min)."},
+                            status_code=400)
+    session = session_of(request)
+    if not prechecks.allow(session):
+        audit("rate_limited", request, sha256=sha)
+        return JSONResponse({"error": "Too many uploads in the last hour. Please wait and try again."},
+                            status_code=429)
+    rng = secrets.SystemRandom()
+    times = []
+    if video:
+        n = min(32, max(8, int(duration / 10)))
+        lo, hi = min(0.5, duration / 4), max(duration - 0.5, duration * 3 / 4)
+        times = sorted(round(rng.uniform(lo, hi), 2) for _ in range(n))
+    cid = secrets.token_urlsafe(16)
+    with prechecks.lock:
+        prechecks.prune()
+        prechecks.challenges[cid] = {"sha256": sha, "size": size, "times": times, "video": video,
+                                     "session": session, "exp": time.time() + TICKET_SECONDS}
+    return JSONResponse({"challenge": cid, "times": times, "width": contentcheck.FRAME_WIDTH})
+
+
+async def api_precheck_frames(request: Request):
+    """Step 2: the browser sends the sampled frames; the server classifies them and issues a ticket."""
+    with prechecks.lock:
+        ch = prechecks.challenges.pop(request.path_params["cid"], None)
+    if not ch or ch["exp"] < time.time() or ch["session"] != session_of(request):
+        return JSONResponse({"error": "This check has expired. Please choose the file again."}, status_code=403)
+    try:
+        d = await read_json(request, 12_000_000)
+        frames = [contentcheck.decode_jpeg(base64.b64decode(f)) for f in (d.get("frames") or [])[:64]]
+    except Exception:
+        return JSONResponse({"error": "Couldn't read the sampled frames."}, status_code=400)
+    if frames and len(frames) != len(ch["times"]):
+        return JSONResponse({"error": "Wrong number of frames."}, status_code=400)
+    sc = await run_in_threadpool(contentcheck.scores, frames, NSFW_MODEL, NSFW_LABELS) if frames else []
+    if flagged(sc):
+        audit("precheck_rejected", request, sha256=ch["sha256"], size=ch["size"], frames=len(sc),
+              over=sum(s >= NSFW_THRESHOLD for s in sc), max=round(max(sc), 3))
+        return JSONResponse({"error": "This video appears to contain sexual content, which can't be uploaded "
+                                      "here. If that's wrong, the check can be tuned by whoever runs this server.",
+                             "rejected": True}, status_code=422)
+    nonce = secrets.token_urlsafe(12)
+    exp = int(time.time() + TICKET_SECONDS)
+    with prechecks.lock:
+        prechecks.tickets[nonce] = {"times": ch["times"] if frames else [],
+                                    "hashes": [contentcheck.phash(f) for f in frames],
+                                    "video": ch["video"], "exp": exp, "used": False}
+    audit("ticket_issued", request, sha256=ch["sha256"], size=ch["size"], frames=len(sc),
+          max=round(max(sc), 3) if sc else None, browser_decoded=bool(frames))
+    return JSONResponse({"ticket": sign({"n": nonce, "h": ch["sha256"], "s": ch["size"], "x": exp,
+                                         "a": ch["session"]})})
+
+
+def take_ticket(request: Request):
+    """Check the X-Upload-Ticket header and use it up. None when pre-checks are off."""
+    if not PRECHECK:
+        return None
+    raw = request.headers.get("x-upload-ticket")
+    if not raw:
+        audit("upload_without_ticket", request)
+        raise PermissionError("Uploads have to be checked first: use the upload box on this site.")
+    payload = unsign(raw)
+    if payload.get("x", 0) < time.time() or payload.get("a") != session_of(request):
+        raise PermissionError("The upload check has expired. Please choose the file again.")
+    with prechecks.lock:
+        rec = prechecks.tickets.get(payload.get("n"))
+        if not rec or rec["used"]:
+            audit("ticket_reused", request, sha256=payload.get("h"))
+            raise PermissionError("That upload check was already used. Please choose the file again.")
+        rec["used"] = True
+    return {**payload, **rec}
+
+
+def match_ticket(ticket: dict, got: dict) -> dict:
+    """The uploaded bytes must be the file that was checked."""
+    if got.get("_sha256") != ticket["h"] or got.get("_size") != ticket["s"]:
+        raise ValueError("The uploaded file isn't the one that was checked. Please choose the file again.")
+    return {"sha256": ticket["h"], "times": ticket["times"], "hashes": [str(h) for h in ticket["hashes"]],
+            "video": ticket["video"]}
+
+
 async def receive_upload(request: Request, dest: pathlib.Path) -> tuple[str, str, dict]:
     """Stream the request body to dest/upload<ext>. Returns (stored name, original file name, details)."""
     raw = request.headers.get("x-summarizer-upload")
@@ -860,15 +1177,18 @@ async def receive_upload(request: Request, dest: pathlib.Path) -> tuple[str, str
         raise ValueError(f"That file is too big (limit {MAX_UPLOAD / 1048576:,.0f} MB).")
     part = dest / "upload.part"
     size = 0
+    digest = hashlib.sha256()
     try:
         with open(part, "wb") as f:
             async for chunk in request.stream():
                 size += len(chunk)
                 if size > MAX_UPLOAD:
                     raise ValueError(f"That file is too big (limit {MAX_UPLOAD / 1048576:,.0f} MB).")
+                digest.update(chunk)
                 f.write(chunk)
         if size == 0:
             raise ValueError("The file was empty.")
+        meta["_sha256"], meta["_size"] = digest.hexdigest(), size
         for old in dest.glob("upload.*"):
             if old != part:
                 old.unlink()
@@ -892,9 +1212,15 @@ async def api_upload(request: Request):
     inp.pop("selection")
     inp["mode"] = "upload"
     inp["upload_name"] = pathlib.PurePath(str(meta.get("name") or "upload")).name[:200]
+    try:
+        ticket = take_ticket(request)
+    except PermissionError as e:
+        return JSONResponse({"error": str(e)}, status_code=403)
     job = store.create(inp, enqueue=False)
     try:
-        stored, _, _ = await receive_upload(request, store.dir(job["id"]))
+        stored, _, got = await receive_upload(request, store.dir(job["id"]))
+        if ticket:
+            inp["precheck"] = match_ticket(ticket, got)
     except ValueError as e:
         store.delete(job["id"])
         return JSONResponse({"error": str(e)}, status_code=413 if "too big" in str(e) else 400)
@@ -913,10 +1239,22 @@ async def api_job_upload(request: Request):
     if job["status"] != "failed":
         return JSONResponse({"error": "This summary isn't waiting for a file."}, status_code=409)
     try:
-        stored, original, _ = await receive_upload(request, store.dir(job["id"]))
+        ticket = take_ticket(request)
+    except PermissionError as e:
+        return JSONResponse({"error": str(e)}, status_code=403)
+    d = store.dir(job["id"])
+    try:
+        stored, original, got = await receive_upload(request, d)
+        pre = match_ticket(ticket, got) if ticket else None
     except ValueError as e:
+        for f in d.glob("upload.*"):
+            f.unlink(missing_ok=True)
         return JSONResponse({"error": str(e)}, status_code=413 if "too big" in str(e) else 400)
-    store.requeue(job, input={**job["input"], "upload": stored, "upload_name": original})
+    new_input = {**job["input"], "upload": stored, "upload_name": original}
+    new_input.pop("precheck", None)
+    if pre:
+        new_input["precheck"] = pre
+    store.requeue(job, input=new_input)
     return JSONResponse({"id": job["id"]}, status_code=202)
 
 
@@ -985,7 +1323,7 @@ async def job_page(request: Request):
 <script>
 const id = {json.dumps(jid)};
 let fallbackReady = false;
-{UPLOAD_JS}
+{upload_js()}
 const labels = {{'summary.pdf': 'PDF', 'summary.md': 'Markdown', 'summary.json': 'Summary JSON',
   'transcript.json': 'Transcript JSON', 'transcript.srt': 'Subtitles (SRT)', 'transcript.txt': 'Transcript text',
   'source.txt': 'Source text', 'report.html': 'Open report'}};
@@ -1011,7 +1349,7 @@ async function poll() {{
       const r = await fetch('/api/jobs/' + id + '/retry', {{method: 'POST', headers: {{'X-Requested-With': 'summarizer'}}}});
       if (r.ok) location.reload(); else b.disabled = false;
     }};
-    if (!{json.dumps(list(FALLBACK_KINDS))}.includes(j.error_kind)) {{
+    if (![...{json.dumps(list(FALLBACK_KINDS))}, ...{json.dumps(list(NO_RETRY_KINDS))}].includes(j.error_kind)) {{
       const a = document.getElementById('again'); a.style.display = ''; a.onclick = () => retry(a);
     }}
     if ({json.dumps(list(FALLBACK_KINDS))}.includes(j.error_kind) && !fallbackReady) {{
@@ -1081,6 +1419,9 @@ app = Starlette(
         Route("/api/jobs", api_create, methods=["POST"]),
         Route("/api/jobs", api_list, methods=["GET"]),
         Route("/api/upload", api_upload, methods=["POST"]),
+        Route("/api/precheck", api_precheck, methods=["POST"]),
+        Route("/api/precheck/{cid}/frames", api_precheck_frames, methods=["POST"]),
+        Mount("/static", StaticFiles(directory=HERE / "static"), name="static"),
         Route("/api/jobs/{id}", api_job, methods=["GET", "DELETE"]),
         Route("/api/jobs/{id}/upload", api_job_upload, methods=["POST"]),
         Route("/api/jobs/{id}/retry", api_retry, methods=["POST"]),
