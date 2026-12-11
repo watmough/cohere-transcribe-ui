@@ -105,6 +105,45 @@ def paragraphs(segments: list[dict]) -> str:
     return "\n\n".join(s["text"].strip() for s in segments if s["text"].strip()) + "\n"
 
 
+def ensure_model(model_key: str):
+    """Load a model once per process (no-op if it is already loaded)."""
+    if server.state["status"].get(model_key) == "ready":
+        return
+    if model_key not in server.enabled_models:
+        server.enabled_models.append(model_key)
+    server.load_model(model_key)
+    if server.state["status"][model_key] != "ready":
+        raise RuntimeError(server.state["status"][model_key])
+
+
+def transcribe_audio(audio: np.ndarray, model_key: str, language=None, mode: str = "clean",
+                     window: float = 120.0, progress=None) -> tuple[list, list, float]:
+    """Transcribe 16 kHz mono audio window by window. Returns (segments, words, seconds taken).
+
+    progress(i, n, seconds_done, x_realtime) is called after each window.
+    """
+    cuts = split_points(audio, window)
+    segments, words, started = [], [], time.perf_counter()
+    for i, (a, b) in enumerate(zip(cuts, cuts[1:]), 1):
+        r = server.transcribe(audio[a:b], language, mode, True, model_key)
+        offset = a / SAMPLE_RATE
+        words += [{"text": w["text"], "start": round(w["start"] + offset, 3),
+                   "end": round(w["end"] + offset, 3)} for w in r["words"]]
+        segments.append({"start": round(offset, 3), "end": round(b / SAMPLE_RATE, 3),
+                         "text": r["text"], "elapsed": round(r["elapsed"], 2)})
+        if progress:
+            done = b / SAMPLE_RATE
+            progress(i, len(cuts) - 1, done, done / (time.perf_counter() - started))
+    return segments, words, time.perf_counter() - started
+
+
+def write_outputs(result: dict, out_dir: pathlib.Path, name: str):
+    """Write NAME.json, NAME.srt and NAME.txt."""
+    (out_dir / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
+    (out_dir / f"{name}.srt").write_text(to_srt(result["words"]))
+    (out_dir / f"{name}.txt").write_text(paragraphs(result["segments"]))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("source", help="audio/video file, or a URL yt-dlp understands")
@@ -137,36 +176,19 @@ def main():
     duration = len(audio) / SAMPLE_RATE
     print(f"{duration / 60:.1f} min of audio", file=sys.stderr)
 
-    if args.model != server.DEFAULT_MODEL:
-        server.enabled_models.append(args.model)
-    server.load_model(args.model)
-    if server.state["status"][args.model] != "ready":
-        raise SystemExit(server.state["status"][args.model])
+    ensure_model(args.model)
 
-    cuts = split_points(audio, args.window)
-    segments, words, started = [], [], time.perf_counter()
-    for i, (a, b) in enumerate(zip(cuts, cuts[1:]), 1):
-        r = server.transcribe(audio[a:b], args.language, args.mode, True, args.model)
-        offset = a / SAMPLE_RATE
-        seg_words = [{"text": w["text"], "start": round(w["start"] + offset, 3),
-                      "end": round(w["end"] + offset, 3)} for w in r["words"]]
-        words += seg_words
-        segments.append({"start": round(offset, 3), "end": round(b / SAMPLE_RATE, 3),
-                         "text": r["text"], "elapsed": round(r["elapsed"], 2)})
-        done = b / SAMPLE_RATE
-        rate = done / (time.perf_counter() - started)
-        print(f"  [{i}/{len(cuts) - 1}] {srt_time(done)[:8]} / {srt_time(duration)[:8]}"
+    def progress(i, n, done, rate):
+        print(f"  [{i}/{n}] {srt_time(done)[:8]} / {srt_time(duration)[:8]}"
               f"  ({rate:.0f}x realtime)", file=sys.stderr)
 
-    total = time.perf_counter() - started
+    segments, words, total = transcribe_audio(audio, args.model, args.language, args.mode, args.window, progress)
     result = {
         "source": args.source, **meta, "model": MODELS[args.model]["id"], "language": args.language,
         "mode": args.mode, "device": server.state["device"], "duration": round(duration, 3),
         "elapsed": round(total, 2), "segments": segments, "words": words,
     }
-    (out_dir / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1))
-    (out_dir / f"{name}.srt").write_text(to_srt(words))
-    (out_dir / f"{name}.txt").write_text(paragraphs(segments))
+    write_outputs(result, out_dir, name)
     print(f"Done in {total:.0f}s ({duration / total:.0f}x realtime). "
           f"Wrote {out_dir / name}.{{txt,srt,json}}", file=sys.stderr)
 

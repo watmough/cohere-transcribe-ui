@@ -52,6 +52,39 @@ wording (not inside quotes). Stick to what the transcript says.
 Transcript:
 """
 
+DOC_PROMPT = """You are given the text of a {what}.{context}{glossary}
+
+Reply with one JSON object only, no prose around it, with these keys:
+- "title": a short descriptive title.
+- "kind": "article", "documentation", "discussion", "paper", "notes" or "other".
+- "participants": authors or people central to the text (empty list if none).
+- "summary": one paragraph (4-8 sentences) on what the text says and why it matters.
+- "key_points": 5-10 objects {{"point": "..."}} in the order they appear; each one or two sentences.
+- "decisions": list of strings, conclusions or recommendations the text makes (empty list if none).
+- "action_items": list of {{"owner": "name or null", "item": "..."}}, concrete next steps it \
+suggests (empty list if none).
+- "open_questions": list of strings, open issues, caveats or claims that need checking (empty list if none).
+- "quotes": 2-5 objects {{"text": "..."}}, short verbatim quotes.
+
+Stick to what the text says.
+
+Text:
+"""
+
+
+def _extras(context, glossary) -> dict:
+    return {"context": f"\n\nContext: {context}" if context else "",
+            "glossary": f"\n\nCorrect spellings of names and terms that may appear: {glossary}"
+            if glossary else ""}
+
+
+def transcript_prompt(lines: str, context=None, glossary=None, moments: int = 8) -> str:
+    return PROMPT.format(**_extras(context, glossary), moments=moments) + lines
+
+
+def document_prompt(text: str, what: str = "web page", context=None, glossary=None) -> str:
+    return DOC_PROMPT.format(**_extras(context, glossary), what=what) + text
+
 
 def fmt_time(t: float) -> str:
     t = int(t)
@@ -136,6 +169,20 @@ def parse_json(text: str) -> dict:
     return json.loads(text[start:end + 1])
 
 
+def ask_model(prompt: str, api_base: str, model: str, effort=None, api_key=None, retries: int = 1) -> dict:
+    """Call the model and parse its JSON answer, retrying once on an unparseable reply."""
+    for attempt in range(retries + 1):
+        reply = chat(api_base, model, prompt, effort, api_key)
+        try:
+            summary = parse_json(reply)
+            summary["_model"] = model
+            return summary
+        except (ValueError, json.JSONDecodeError) as e:
+            if attempt == retries:
+                raise ValueError(f"could not parse the model's reply ({e}): {reply[:500]}")
+            prompt += "\n\nYour previous reply was not valid JSON. Reply with one JSON object only."
+
+
 # --------------------------------------------------------------------------- frames
 
 def grab(video: pathlib.Path, t: float, width: int, quality: int = 4) -> bytes:
@@ -170,19 +217,85 @@ def best_frame_time(video: pathlib.Path, t: float, duration: float) -> float:
     return max(candidates, key=lambda c: sharpness(video, c))
 
 
+def screenshots(video: pathlib.Path, summary: dict, duration: float, width: int = 1024,
+                image_dir=None, out_dir: pathlib.Path = pathlib.Path(".")) -> dict:
+    """Grab the sharpest frame near each key moment. Returns {moment index: image URL}:
+    base64 data URLs, or (with image_dir) paths relative to out_dir of JPEG files written there."""
+    images = {}
+    for i, m in enumerate(summary.get("key_moments", [])):
+        try:
+            t = best_frame_time(video, parse_time(m["time"]), duration)
+            jpeg = grab(video, t, width)
+            if not jpeg:
+                raise ValueError("no frame")
+            if image_dir:
+                name = f"{i + 1:02}-{fmt_time(parse_time(m['time'])).replace(':', '-')}.jpg"
+                (out_dir / image_dir).mkdir(parents=True, exist_ok=True)
+                (out_dir / image_dir / name).write_bytes(jpeg)
+                images[i] = f"{pathlib.PurePosixPath(image_dir) / name}".replace(" ", "%20")
+            else:
+                images[i] = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+            print(f"  screenshot {i + 1}: {m['time']} -> {fmt_time(t)}", file=sys.stderr)
+        except (subprocess.CalledProcessError, ValueError, KeyError) as e:
+            print(f"  skipped screenshot for {m.get('time')}: {e}", file=sys.stderr)
+    return images
+
+
 # --------------------------------------------------------------------------- report
 
-def render(s: dict, transcript: dict, images: dict, include_transcript: bool, lines: str) -> str:
+def normalize(s: dict) -> dict:
+    """Coerce the model's answer to the expected shapes: models sometimes return plain strings where
+    objects were asked for (or the reverse), or a single value where a list was asked for."""
+    def as_list(v):
+        return v if isinstance(v, list) else ([] if v in (None, "") else [v])
+
+    def objs(v, key):
+        out = []
+        for x in as_list(v):
+            if isinstance(x, dict):
+                if x.get(key) is None:
+                    x = {**x, key: next((str(y) for y in x.values() if isinstance(y, str) and y), "")}
+                out.append(x)
+            elif x not in (None, ""):
+                out.append({key: str(x)})
+        return out
+
+    def strs(v):
+        return [x if isinstance(x, str) else
+                next((str(y) for y in x.values() if isinstance(y, str)), str(x)) if isinstance(x, dict) else str(x)
+                for x in as_list(v) if x not in (None, "")]
+
+    s = dict(s)
+    for field, key in (("key_points", "point"), ("action_items", "item"), ("quotes", "text"),
+                       ("key_moments", "title")):
+        s[field] = objs(s.get(field), key)
+    for field in ("decisions", "open_questions", "participants"):
+        s[field] = strs(s.get(field))
+    for field in ("title", "summary"):
+        if s.get(field) is not None and not isinstance(s[field], str):
+            s[field] = str(s[field])
+    return s
+
+
+def _at(item: dict) -> str:
+    return f"**[{item['time']}]** " if item.get("time") else ""
+
+
+def render(s: dict, transcript: dict, images: dict, include_transcript: bool, lines: str,
+           heading: str = "Transcript", label: str = "Full timestamped transcript") -> str:
+    s = normalize(s)
     md = [f"# {s.get('title') or transcript.get('title') or 'Summary'}", ""]
-    meta = [f"**Source:** `{transcript.get('source')}`",
-            f"**Length:** {fmt_time(transcript.get('duration', 0))}"]
+    meta = [f"**Source:** `{transcript.get('source')}`"]
+    if transcript.get("duration"):
+        meta.append(f"**Length:** {fmt_time(transcript['duration'])}")
     if s.get("participants"):
         meta.append(f"**Participants:** {', '.join(s['participants'])}")
-    meta.append(f"**Transcribed by:** {transcript.get('model')} · **Summarized by:** {s.get('_model')}")
+    meta.append((f"**Transcribed by:** {transcript['model']} · " if transcript.get("model") else "")
+                + f"**Summarized by:** {s.get('_model')}")
     md += ["  \n".join(meta), "", "## Summary", "", s.get("summary", ""), ""]
 
     if s.get("key_points"):
-        md += ["## Key points", ""] + [f"- **[{p['time']}]** {p['point']}" for p in s["key_points"]] + [""]
+        md += ["## Key points", ""] + [f"- {_at(p)}{p['point']}" for p in s["key_points"]] + [""]
     if s.get("decisions"):
         md += ["## Decisions", ""] + [f"- {d}" for d in s["decisions"]] + [""]
     if s.get("action_items"):
@@ -198,9 +311,9 @@ def render(s: dict, transcript: dict, images: dict, include_transcript: bool, li
             if i in images:
                 md += [f"![{m['title']}]({images[i]})", ""]
     if s.get("quotes"):
-        md += ["## Quotes", ""] + [f"> **[{q['time']}]** “{q['text']}”" + "\n" for q in s["quotes"]]
+        md += ["## Quotes", ""] + [f"> {_at(q)}“{q['text']}”" + "\n" for q in s["quotes"]]
     if include_transcript:
-        md += ["## Transcript", "", "<details><summary>Full timestamped transcript</summary>", "",
+        md += [f"## {heading}", "", f"<details><summary>{label}</summary>", "",
                lines.replace("\n", "  \n"), "", "</details>", ""]
     return "\n".join(md)
 
@@ -240,11 +353,7 @@ def main():
     if args.from_json:
         summary = json.loads(saved.read_text())
     else:
-        prompt = PROMPT.format(
-            context=f"\n\nContext: {args.context}" if args.context else "",
-            glossary=f"\n\nCorrect spellings of names and terms that may appear: {args.glossary}"
-            if args.glossary else "",
-            moments=args.moments) + lines
+        prompt = transcript_prompt(lines, args.context, args.glossary, args.moments)
         api_base = args.api_base
         tunnel = None
         if args.ssh:
@@ -273,21 +382,8 @@ def main():
 
     images = {}
     if video:
-        duration = transcript.get("duration") or 0
-        for i, m in enumerate(summary.get("key_moments", [])):
-            try:
-                t = best_frame_time(video, parse_time(m["time"]), duration)
-                jpeg = grab(video, t, args.width)
-                if args.image_dir:
-                    name = f"{i + 1:02}-{fmt_time(parse_time(m['time'])).replace(':', '-')}.jpg"
-                    (out.parent / args.image_dir).mkdir(parents=True, exist_ok=True)
-                    (out.parent / args.image_dir / name).write_bytes(jpeg)
-                    images[i] = f"{pathlib.PurePosixPath(args.image_dir) / name}".replace(" ", "%20")
-                else:
-                    images[i] = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
-                print(f"  screenshot {i + 1}: {m['time']} -> {fmt_time(t)}", file=sys.stderr)
-            except (subprocess.CalledProcessError, ValueError, KeyError) as e:
-                print(f"  skipped screenshot for {m.get('time')}: {e}", file=sys.stderr)
+        images = screenshots(video, summary, transcript.get("duration") or 0, args.width,
+                             args.image_dir, out.parent)
 
     out.write_text(render(summary, transcript, images, not args.no_transcript, lines))
     print(f"Wrote {out} ({out.stat().st_size / 1e6:.1f} MB)", file=sys.stderr)
