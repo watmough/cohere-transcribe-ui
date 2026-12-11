@@ -106,8 +106,12 @@ A new tab shows progress, then the report with links to the **Markdown** (images
 ```bash
 git clone -b feature/summary-service https://github.com/watmough/cohere-transcribe-ui.git && cd cohere-transcribe-ui
 uv venv --python=3.13
-uv pip install torch --index-url https://download.pytorch.org/whl/rocm7.2   # AMD; or cu128 (NVIDIA) / plain torch (Mac, CPU)
 uv pip install "transformers[audio] @ git+https://github.com/huggingface/transformers" -r requirements-service.txt
+# AMD GPUs: replace torch/torchaudio with a *matched* ROCm pair (word timestamps need torchaudio's
+# compiled forced_align, which must match torch exactly; the PyPI torchaudio is a CUDA build).
+# Tested on a Ryzen AI Max+ 395 / Radeon 8060S (gfx1151): ~25 bf16 TFLOPS.
+uv pip install --reinstall-package torch --reinstall-package torchaudio \
+    "torch==2.11.0+rocm7.2" "torchaudio==2.11.0+rocm7.2" --index-url https://download.pytorch.org/whl/rocm7.2
 sh deploy/install-service.sh        # systemd user service; creates ~/.config/media-summarizer/env with a random token
 ```
 
