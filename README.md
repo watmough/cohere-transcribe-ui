@@ -97,14 +97,19 @@ On an AMD Ryzen AI Max (Strix Halo) box, Qwen 3.8 27B takes about 2-3 minutes to
 
 - **selected text** → summarized directly;
 - a **playing video or audio** → its page (or the media file itself) is downloaded, transcribed and summarized, with key-moment screenshots;
-- otherwise the **page URL** → a video site (anything yt-dlp handles, e.g. YouTube) is treated as media, and any other page has its article text extracted and summarized.
+- otherwise the **page URL** → a video site (anything yt-dlp handles, e.g. YouTube) is treated as media, and any other page has its article text extracted and summarized;
+- a page with **no web address the server can open** (e.g. a video file opened in the browser) → an upload page.
+
+You can also **upload a recording** from the home page.
+
+**When a site won't let the server download** (YouTube's *"Sign in to confirm you're not a bot"*, private, members-only, age-restricted or region-locked videos, unsupported sites), the job page explains what happened in plain words and walks you through getting the file yourself: the site's own download option, or a ready-to-copy `yt-dlp` command for your computer, which can use your browser's sign-in. Dropping the file on that page continues the same summary, keeping its title and link. A *Try again* button re-runs the server download later; bot-check blocks usually clear within a day.
 
 A new tab shows progress, then the report with links to the **Markdown** (images embedded), **JSON**, **PDF**, transcript (`.json`, `.srt`, `.txt`) and an HTML view. Jobs run one at a time and survive restarts.
 
 **Install** on the machine with the GPU (Linux shown; macOS works the same apart from the systemd step):
 
 ```bash
-git clone -b feature/summary-service https://github.com/watmough/cohere-transcribe-ui.git && cd cohere-transcribe-ui
+git clone https://github.com/watmough/cohere-transcribe-ui.git && cd cohere-transcribe-ui
 uv venv --python=3.13
 uv pip install "transformers[audio] @ git+https://github.com/huggingface/transformers" -r requirements-service.txt
 # AMD GPUs: replace torch/torchaudio with a *matched* ROCm pair (word timestamps need torchaudio's
@@ -127,13 +132,15 @@ The script prints a sign-in link, `http://<host>:8537/?token=…`. Open it once 
 | `SUMMARY_API_BASE`, `SUMMARY_MODEL`, `SUMMARY_API_KEY`, `SUMMARY_EFFORT` | Ollama, `qwen3.8:27b` | Summary model (any OpenAI-compatible server) |
 | `SUMMARIZER_ASR_MODEL` | `full` | `nano` or `full` speech model |
 | `SUMMARIZER_MAX_MINUTES` | `180` | Longest media accepted |
+| `SUMMARIZER_MAX_UPLOAD_MB` | `4096` | Largest file upload |
 | `SUMMARIZER_DATA`, `SUMMARIZER_KEEP_DAYS` | `~/.local/share/media-summarizer`, `30` | Job storage and retention |
 | `SUMMARIZER_YTDLP_JS_RUNTIME`, `SUMMARIZER_YTDLP_COOKIES` | first of deno/node/bun; none | yt-dlp JavaScript runtime (needed for YouTube) and optional cookies file |
 
-**API**: `POST /api/jobs` with JSON `{"url": …}` or `{"selection": …, "url": …}` (optional `context`, `glossary`), then `GET /api/jobs/{id}` until `status` is `done`; files are at `/jobs/{id}/files/{name}`.
+**API**: `POST /api/jobs` with JSON `{"url": …}` or `{"selection": …, "url": …}` (optional `context`, `glossary`), then `GET /api/jobs/{id}` until `status` is `done`; files are at `/jobs/{id}/files/{name}`. Uploads: `POST /api/upload` with the file as the raw body and an `X-Summarizer-Upload` header holding URL-encoded JSON (`name`, optional `url`, `title`, `context`, `glossary`); `POST /api/jobs/{id}/upload` adds a file to a failed job. A failed job's `error_kind` (`blocked`, `signin`, `geo`, `unsupported`, `download`, `decode`) says why; `POST /api/jobs/{id}/retry` (header `X-Requested-With: summarizer`) runs it again.
 
 **Notes and limits**
 - The bookmarklet opens a new tab and passes the page URL, title, playback position and selection in the URL *fragment*, which browsers never send to the server, so nothing ends up in logs or proxies. The new tab then submits it with a same-origin `POST`. That avoids the mixed-content and CORS blocks a bookmarklet on an HTTPS page would hit when calling an HTTP LAN service directly.
+- Bookmarklets don't run on the browser's own pages (new tab, settings, some built-in PDF viewers).
 - Videos inside cross-site embeds (e.g. a YouTube player in a blog post) aren't visible to the bookmarklet, so open the video's own page. The server can't fetch pages behind a sign-in; select the text instead.
 - Reports are rendered with raw HTML disabled and served with a no-script Content Security Policy, because summaries of arbitrary pages are untrusted text.
 - **Terms of service:** downloading from YouTube and some other sites is against their terms except where they offer a download. This is a personal tool; check the terms of the sites you use it with, and don't expose it publicly.
