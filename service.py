@@ -214,6 +214,14 @@ def run_media(job: dict, url: str):
     if media is None:
         raise JobError("Download produced no file.")
     meta = {k: info.get(k) for k in ("id", "title", "uploader", "upload_date", "duration", "webpage_url")}
+    if not job["input"].get("context"):
+        # The title, channel and description spell names and jargon correctly, which the speech
+        # recognizer often doesn't; give them to the model as context.
+        desc = re.sub(r"\s+", " ", info.get("description") or "")[:800]
+        job["input"]["auto_context"] = " ".join(x for x in (
+            f"Title: {info.get('title')}." if info.get("title") else "",
+            f"Channel: {info.get('uploader')}." if info.get("uploader") else "",
+            f"Description: {desc}" if desc else "") if x)
     try:
         transcribe_and_summarize(job, media, url, meta)
     finally:
@@ -253,8 +261,8 @@ def transcribe_and_summarize(job: dict, media: pathlib.Path, source: str, meta: 
     job["detail"] = None
 
     lines = summarize.timestamped(result)
-    summary = ask(job, summarize.transcript_prompt(lines, job["input"].get("context"),
-                                                  job["input"].get("glossary")), 0.6)
+    context = job["input"].get("context") or job["input"].get("auto_context")
+    summary = ask(job, summarize.transcript_prompt(lines, context, job["input"].get("glossary")), 0.6)
     images = {}
     if has_video(media):
         store.update(job, stage="Taking screenshots", progress=0.92)
