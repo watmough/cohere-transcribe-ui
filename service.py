@@ -1,7 +1,7 @@
 """Summarize-anything web service: send a video, a web page or selected text from any browser (via a
 bookmarklet) and get back a summary as Markdown, JSON and PDF.
 
-    .venv/bin/python service.py            # then open http://127.0.0.1:8790/
+    .venv/bin/python service.py            # then open http://127.0.0.1:8537/
 
 What it does with a submission:
 - a URL yt-dlp recognises as media (YouTube, Vimeo, podcasts, direct .mp4/.mp3 ...), or the page of a
@@ -54,7 +54,7 @@ def env(name, default=None):
 
 
 HOST = env("SUMMARIZER_HOST", "127.0.0.1")
-PORT = int(env("SUMMARIZER_PORT", "8790"))
+PORT = int(env("SUMMARIZER_PORT", "8537"))
 DATA = pathlib.Path(env("SUMMARIZER_DATA", "~/.local/share/media-summarizer")).expanduser()
 TOKEN = env("SUMMARIZER_TOKEN")                      # optional shared secret for the web UI and API
 PUBLIC_URL = env("SUMMARIZER_PUBLIC_URL")            # base URL baked into bookmarklets (default: as browsed)

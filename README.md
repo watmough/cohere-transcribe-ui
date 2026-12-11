@@ -115,13 +115,13 @@ uv pip install --reinstall-package torch --reinstall-package torchaudio \
 sh deploy/install-service.sh        # systemd user service; creates ~/.config/media-summarizer/env with a random token
 ```
 
-The script prints a sign-in link, `http://<host>:8790/?token=…`. Open it once in each browser you'll use (a cookie keeps you signed in), then open `/bookmarklet` and drag **📝 Summarize** to the bookmarks bar.
+The script prints a sign-in link, `http://<host>:8537/?token=…`. Open it once in each browser you'll use (a cookie keeps you signed in), then open `/bookmarklet` and drag **📝 Summarize** to the bookmarks bar.
 
 **Configuration** is only through environment variables, kept in `~/.config/media-summarizer/env` (mode 600, outside the repo). [`deploy/media-summarizer.env.example`](deploy/media-summarizer.env.example) documents them all:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SUMMARIZER_HOST` / `SUMMARIZER_PORT` | `127.0.0.1` / `8790` | Listen address. Use `0.0.0.0` for the LAN |
+| `SUMMARIZER_HOST` / `SUMMARIZER_PORT` | `127.0.0.1` / `8537` | Listen address. Use `0.0.0.0` for the LAN |
 | `SUMMARIZER_TOKEN` | none | Shared secret for the UI and API (cookie after `?token=` sign-in, or `Authorization: Bearer`). **Set it whenever the service listens beyond localhost** |
 | `SUMMARIZER_PUBLIC_URL` | as browsed | Base URL baked into the bookmarklet |
 | `SUMMARY_API_BASE`, `SUMMARY_MODEL`, `SUMMARY_API_KEY`, `SUMMARY_EFFORT` | Ollama, `qwen3.8:27b` | Summary model (any OpenAI-compatible server) |

@@ -24,7 +24,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now media-summarizer.service
 systemctl --user restart media-summarizer.service
 
-port=$(sed -n 's/^SUMMARIZER_PORT=//p' "$envfile"); port=${port:-8790}
+port=$(sed -n 's/^SUMMARIZER_PORT=//p' "$envfile"); port=${port:-8537}
 token=$(sed -n 's/^SUMMARIZER_TOKEN=//p' "$envfile")
 echo
 echo "Running: systemctl --user status media-summarizer    Logs: journalctl --user -u media-summarizer -f"
