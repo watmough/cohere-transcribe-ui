@@ -1,0 +1,10 @@
+# Extra dependencies for service.py (install torch and transformers first; see README)
+starlette
+uvicorn
+python-multipart
+websockets
+yt-dlp[default]
+trafilatura
+markdown-it-py
+weasyprint
+accelerate
