@@ -15,6 +15,7 @@ host-specific or secret lives in the code. Jobs run one at a time on a single wo
 """
 
 import base64
+import contextvars
 import copy
 import hashlib
 import hmac
@@ -60,7 +61,10 @@ def env(name, default=None):
 HOST = env("SUMMARIZER_HOST", "127.0.0.1")
 PORT = int(env("SUMMARIZER_PORT", "8537"))
 DATA = pathlib.Path(env("SUMMARIZER_DATA", "~/.local/share/media-summarizer")).expanduser()
-TOKEN = env("SUMMARIZER_TOKEN")                      # optional shared secret for the web UI and API
+# Who may sign in: a regular expression the whole (lower-cased) email address must match, e.g.
+# '[^@]+@example\.com' or 'you@example\.com|partner@example\.org'. Required: without a usable pattern
+# the service shows a setup page instead of the app (see email_policy).
+EMAIL_PATTERN = env("SUMMARIZER_EMAIL_PATTERN")
 PUBLIC_URL = env("SUMMARIZER_PUBLIC_URL")            # base URL baked into bookmarklets (default: as browsed)
 API_BASE = env("SUMMARY_API_BASE", "http://localhost:11434/v1")
 LLM_MODEL = env("SUMMARY_MODEL", "qwen3.8:27b")
@@ -81,12 +85,54 @@ NSFW_MODEL = env("SUMMARIZER_NSFW_MODEL", "Falconsai/nsfw_image_detection")
 NSFW_LABELS = {x.strip().lower() for x in env("SUMMARIZER_NSFW_LABELS", "nsfw,porn,hentai").split(",") if x.strip()}
 NSFW_THRESHOLD = float(env("SUMMARIZER_NSFW_THRESHOLD", "0.8"))
 NSFW_MIN_FRAMES = int(env("SUMMARIZER_NSFW_MIN_FRAMES", "2"))    # frames over the threshold to reject
-SIGNING_KEY = (env("SUMMARIZER_SIGNING_KEY") or secrets.token_hex(32)).encode()   # default: per process
 TICKET_SECONDS = 15 * 60
 MAX_TEXT = 150_000                                   # characters of page/selection text sent to the model
 JOBS = DATA / "jobs"
 JOB_ID = re.compile(r"^[0-9a-f]{12}$")
-AUTH_COOKIE = "ms_auth"
+USER_COOKIE = "ms_user"
+CURRENT_USER: contextvars.ContextVar = contextvars.ContextVar("user", default=None)
+
+
+def _signing_key() -> bytes:
+    """Signs sign-in cookies and upload tickets. Kept in DATA so a restart doesn't sign everyone out."""
+    if env("SUMMARIZER_SIGNING_KEY"):
+        return env("SUMMARIZER_SIGNING_KEY").encode()
+    path = DATA / "signing.key"
+    try:
+        return bytes.fromhex(path.read_text().strip())
+    except (OSError, ValueError):
+        pass
+    DATA.mkdir(parents=True, exist_ok=True)
+    key = secrets.token_bytes(32)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(key.hex())
+    tmp.replace(path)
+    return key
+
+
+SIGNING_KEY = _signing_key()
+EMAIL_SHAPE = re.compile(r"[^@\s]{1,64}@[^@\s]+\.[^@\s]+")
+
+
+def email_policy() -> tuple:
+    """(compiled pattern, None), or (None, what's wrong). A pattern that accepts an address at a domain
+    nobody can own is treated as missing: it would let anyone in."""
+    if not EMAIL_PATTERN:
+        return None, "SUMMARIZER_EMAIL_PATTERN is not set."
+    try:
+        rx = re.compile(EMAIL_PATTERN, re.IGNORECASE)
+    except re.error as e:
+        return None, f"SUMMARIZER_EMAIL_PATTERN is not a valid regular expression ({e})."
+    probes = ("nobody@example.invalid", f"x{secrets.token_hex(4)}@{secrets.token_hex(6)}.invalid")
+    if any(rx.fullmatch(p) for p in probes):
+        return None, ("SUMMARIZER_EMAIL_PATTERN is too broad: it accepts made-up addresses such as "
+                      "nobody@example.invalid, so anyone could sign in.")
+    return rx, None
+
+
+EMAIL_RX, SETUP_PROBLEM = email_policy()
 SID_COOKIE = "ms_sid"
 
 
@@ -118,9 +164,9 @@ class Store:
     def dir(self, job_id: str) -> pathlib.Path:
         return JOBS / job_id
 
-    def create(self, inp: dict, enqueue: bool = True) -> dict:
+    def create(self, inp: dict, owner: str, enqueue: bool = True) -> dict:
         job_id = uuid.uuid4().hex[:12]
-        job = {"id": job_id, "created": time.time(), "status": "queued" if enqueue else "uploading",
+        job = {"id": job_id, "owner": owner, "created": time.time(), "status": "queued" if enqueue else "uploading",
                "stage": "Queued" if enqueue else "Uploading", "progress": 0,
                "title": inp.get("title") or inp.get("url") or inp.get("upload_name") or "Selected text",
                "input": inp, "files": [], "log": [], "error": None, "detail": None, "elapsed": None}
@@ -158,9 +204,19 @@ class Store:
             job = self.jobs.get(job_id)
             return copy.deepcopy(job) if job else None
 
-    def recent(self, n: int = 50) -> list[dict]:
+    def recent(self, n: int = 50, owner: str = None) -> list[dict]:
+        """Newest first; only `owner`'s jobs if given."""
         with self.lock:
-            return sorted(self.jobs.values(), key=lambda j: j["created"], reverse=True)[:n]
+            jobs = [j for j in self.jobs.values() if owner is None or j.get("owner") == owner]
+            return sorted(jobs, key=lambda j: j["created"], reverse=True)[:n]
+
+    def claim_unowned(self, owner: str) -> int:
+        """Jobs from before accounts existed go to the first account created."""
+        with self.lock:
+            mine = [j for j in self.jobs.values() if not j.get("owner")]
+            for j in mine:
+                self.update(j, owner=owner)
+        return len(mine)
 
     def delete(self, job_id: str):
         with self.lock:
@@ -589,6 +645,16 @@ details.menu .list { position: absolute; right: 0; top: calc(100% + 4px); backgr
                      border-radius: 8px; padding: 4px; min-width: 150px; box-shadow: 0 6px 20px rgba(0,0,0,.12); }
 details.menu .list a { display: block; padding: 5px 10px; border-radius: 6px; color: var(--fg); text-decoration: none; }
 details.menu .list a:hover { background: var(--card); }
+details.menu .list .who { margin: 4px 10px 8px; font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+details.menu .list .who b { color: var(--fg); font-weight: 600; }
+details.menu .list form { margin: 0; }
+details.menu .list button { display: block; width: 100%; text-align: left; padding: 5px 10px; border: 0;
+                            border-radius: 6px; background: none; color: var(--fg); font: inherit; cursor: pointer; }
+details.menu .list button:hover { background: var(--card); color: var(--bad); }
+details.menu.user .list { min-width: 200px; }
+.top .em { max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 700px) { .top .em { display: none; } }
+.signin { max-width: 460px; margin: 10vh auto 0; }
 article.report { max-width: 900px; margin: 0 auto; }
 @media (max-width: 760px) { body.app { display: block; } .side { width: auto; height: auto; max-height: 38vh;
         position: static; border-right: 0; border-bottom: 1px solid var(--line); } main { padding: 18px 14px 48px; } }
@@ -690,7 +756,7 @@ def sidebar(current: str = None) -> str:
         f"<a href='/jobs/{j['id']}' data-id='{j['id']}'{' class=cur' if j['id'] == current else ''}>"
         f"<span class=s>{STATUS_ICON.get(j['status'], '')}</span><span class=t>{html.escape(str(j['title'])[:160])}</span>"
         f"<span class=d>{time.strftime('%d %b', time.localtime(j['created']))}</span></a>"
-        for j in store.recent(200)) or "<p class='muted empty'>No summaries yet.</p>"
+        for j in store.recent(200, CURRENT_USER.get())) or "<p class='muted empty'>No summaries yet.</p>"
     return (f"<aside class=side><a class=brand href='/'>📝 Media Summarizer</a>"
             f"<a class='btn new' href='/'>+ New summary</a><nav id=jobs>{items}</nav></aside>")
 
@@ -725,9 +791,20 @@ ICONS = {
     "download": _SVG.format("<path d='M12 4v11'/><path d='m7 10 5 5 5-5'/><path d='M5 20h14'/>"),
     "text": _SVG.format("<path d='M6 3h9l4 4v14H6z'/><path d='M9 12h7M9 16h7'/>"),
     "open": _SVG.format("<path d='M14 4h6v6'/><path d='M20 4 11 13'/><path d='M18 14v6H4V6h6'/>"),
+    "user": _SVG.format("<circle cx='12' cy='8' r='4'/><path d='M4 21c0-4 4-6 8-6s8 2 8 6'/>"),
     "trash": _SVG.format("<path d='M4 7h16'/><path d='M10 11v6M14 11v6'/><path d='M6 7l1 13h10l1-13'/>"
                          "<path d='M9 7V4h6v3'/>"),
 }
+
+
+def user_menu() -> str:
+    email = CURRENT_USER.get()
+    if not email:
+        return ""
+    e = html.escape(email)
+    return (f"<details class='menu user'><summary class=iconbtn title='Signed in as {e}'>{ICONS['user']}"
+            f"<span class=em>{e}</span> ▾</summary><div class=list><p class=who>Signed in as<br><b>{e}</b></p>"
+            "<form method=post action=/signout><button type=submit>Sign out</button></form></div></details>")
 
 
 def app_page(title: str, body: str, current: str = None, status: str = "app", code: int = 200,
@@ -737,7 +814,7 @@ def app_page(title: str, body: str, current: str = None, status: str = "app", co
     body = ("<script>if (localStorage.getItem('ms_side') === '0') document.body.classList.add('noside')</script>"
             f"{sidebar(current)}<main><header class=top><button class=iconbtn id=sidetoggle type=button "
             f"title='Hide or show the list of summaries' aria-label='Toggle sidebar'>{ICONS['sidebar']}</button>"
-            f"{top_left}<span class=sp></span>{top_right}</header>{body}</main>"
+            f"{top_left}<span class=sp></span>{top_right}{user_menu()}</header>{body}</main>"
             f"<script>{SIDEBAR_JS % json.dumps(STATUS_ICON)}</script>")
     return HTMLResponse(report_page(title, body, head=icon_link(status), body_class="app"), status_code=code)
 
@@ -748,39 +825,138 @@ def base_url(request: Request) -> str:
 
 # --------------------------------------------------------------------------- auth
 
-def auth_value() -> str:
-    return hashlib.sha256(f"media-summarizer:{TOKEN}".encode()).hexdigest()
+def user_cookie(email: str) -> str:
+    body = base64.urlsafe_b64encode(email.encode()).decode().rstrip("=")
+    return body + "." + hmac.new(SIGNING_KEY, b"user:" + body.encode(), hashlib.sha256).hexdigest()
 
 
-def authorized(request: Request) -> bool:
-    if not TOKEN:
-        return True
-    bearer = request.headers.get("authorization", "")
-    if bearer.startswith("Bearer ") and hmac.compare_digest(bearer[7:], TOKEN):
-        return True
-    return hmac.compare_digest(request.cookies.get(AUTH_COOKIE, ""), auth_value())
+def signed_in(request: Request):
+    """The signed-in email address, or None. An account stops working if it's removed from users.json
+    or the pattern no longer allows it."""
+    body, _, sig = request.cookies.get(USER_COOKIE, "").partition(".")
+    if not body or not hmac.compare_digest(
+            sig, hmac.new(SIGNING_KEY, b"user:" + body.encode(), hashlib.sha256).hexdigest()):
+        return None
+    try:
+        email = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode()
+    except ValueError:
+        return None
+    return email if EMAIL_RX and EMAIL_RX.fullmatch(email) and users.exists(email) else None
 
 
-def set_auth_cookie(resp: Response, request: Request):
-    resp.set_cookie(AUTH_COOKIE, auth_value(), max_age=400 * 86400, httponly=True, samesite="lax",
+class Users:
+    """Accounts in DATA/users.json: just email addresses. There are no passwords and no email
+    verification; the pattern is the only gate (fine on a home network, not on the internet)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.path = DATA / "users.json"
+        self.users: dict[str, dict] = {}
+
+    def load(self):
+        try:
+            self.users = json.loads(self.path.read_text())
+        except (OSError, json.JSONDecodeError):
+            self.users = {}
+
+    def exists(self, email: str) -> bool:
+        return email in self.users
+
+    def add(self, email: str) -> bool:
+        """True if this created the account."""
+        with self.lock:
+            if email in self.users:
+                return False
+            self.users[email] = {"created": time.time()}
+            DATA.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.users, indent=1))
+            tmp.replace(self.path)
+            return True
+
+
+users = Users()
+
+
+def safe_next(nxt) -> str:
+    nxt = str(nxt or "/")
+    return nxt if nxt.startswith("/") and not nxt.startswith("//") and "\\" not in nxt else "/"
+
+
+def signin_page(nxt: str = "/", error: str = "", email: str = "", code: int = 200) -> HTMLResponse:
+    err = f"<p class=bad>{html.escape(error)}</p>" if error else ""
+    return page("Sign in · Media Summarizer", f"""<div class=signin><h1>📝 Media Summarizer</h1>
+<p class=muted>Summaries of videos, talks and web pages, made on this server.</p>
+<div class=card><form method=post action=/signin id=f>
+<label for=e>Email address</label>
+<input id=e name=email type=email required autofocus autocomplete=email value="{html.escape(email)}">
+<input type=hidden name=next id=n value="{html.escape(nxt)}">{err}
+<p><button class=btn>Continue</button></p></form>
+<p class=muted>New here? Continuing creates your account. Use the same address on your other
+computers to see your summaries there. There's no password: this server only accepts the addresses
+its owner allows.</p></div></div>
+<script>document.getElementById('f').onsubmit = () => {{ document.getElementById('n').value += location.hash }}</script>""",
+                code)
+
+
+def setup_page() -> HTMLResponse:
+    return page("Setup needed · Media Summarizer", f"""<div class=signin><h1>📝 Media Summarizer: setup needed</h1>
+<div class=card><p class=bad>{html.escape(SETUP_PROBLEM)}</p>
+<p>Whoever runs this server needs to set <code>SUMMARIZER_EMAIL_PATTERN</code> to a regular expression
+that the whole email address must match, then restart the service. For example:</p>
+<pre>SUMMARIZER_EMAIL_PATTERN='[^@]+@example\\.com'
+SUMMARIZER_EMAIL_PATTERN='you@example\\.com|partner@example\\.org'</pre>
+<p class=muted>In a systemd env file, keep the single quotes so the backslashes survive.</p></div></div>""", 503)
+
+
+async def signin(request: Request):
+    if request.method != "POST":
+        return RedirectResponse("/", status_code=303)
+    form = await request.form()
+    nxt = safe_next(form.get("next"))
+    email = str(form.get("email", "")).strip().lower()
+    if len(email) > 254 or not EMAIL_SHAPE.fullmatch(email):
+        return signin_page(nxt, "That doesn't look like an email address.", email, 400)
+    if not EMAIL_RX.fullmatch(email):
+        print(json.dumps({"audit": "signin-refused", "t": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                          "ip": request.client.host if request.client else None}), file=sys.stderr, flush=True)
+        return signin_page(nxt, "That address can't be used on this server. Check it, or ask whoever "
+                                "runs the server to allow it.", email, 403)
+    if users.add(email):
+        claimed = store.claim_unowned(email) if len(users.users) == 1 else 0
+        print(json.dumps({"audit": "account-created", "t": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                          "claimed_jobs": claimed}), file=sys.stderr, flush=True)
+    resp = RedirectResponse(nxt, status_code=303)
+    resp.set_cookie(USER_COOKIE, user_cookie(email), max_age=400 * 86400, httponly=True, samesite="lax",
                     secure=request.url.scheme == "https")
+    return resp
+
+
+async def signout(request: Request):
+    resp = RedirectResponse("/", status_code=303)
+    resp.delete_cookie(USER_COOKIE)
+    return resp
 
 
 class Guard(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
-        if path in ("/login", "/healthz", "/favicon.ico") or path.startswith("/icons/") or authorized(request):
+        open_paths = path in ("/healthz", "/favicon.ico") or path.startswith("/icons/")
+        user = signed_in(request) if EMAIL_RX else None
+        CURRENT_USER.set(user)              # copied into the request's task by call_next
+        if SETUP_PROBLEM and not open_paths:
+            resp = (JSONResponse({"error": "setup needed", "detail": SETUP_PROBLEM}, status_code=503)
+                    if path.startswith("/api/") else setup_page())
+        elif open_paths or user or path in ("/signin", "/signout"):
             resp = await call_next(request)
-        elif TOKEN and hmac.compare_digest(request.query_params.get("token", ""), TOKEN):
-            # ?token=... once per browser: remember it in a cookie and drop it from the address bar
-            q = urllib.parse.urlencode([(k, v) for k, v in request.query_params.multi_items() if k != "token"])
-            resp = RedirectResponse(path + (f"?{q}" if q else ""), status_code=303)
-            set_auth_cookie(resp, request)
         elif path.startswith("/api/"):
-            resp = JSONResponse({"error": "unauthorized"}, status_code=401)
+            resp = JSONResponse({"error": "sign in first"}, status_code=401)
+        elif request.method == "GET" and not path.startswith("/static/"):
+            # Any page: sign in right here, then come back to it (the form adds the URL's #fragment,
+            # which is how the bookmarklet passes what to summarise).
+            resp = signin_page(path + (f"?{request.url.query}" if request.url.query else ""))
         else:
-            resp = RedirectResponse("/login?next=" + urllib.parse.quote(path + (
-                f"?{request.url.query}" if request.url.query else "")), status_code=303)
+            resp = JSONResponse({"error": "sign in first"}, status_code=401)
         if not request.cookies.get(SID_COOKIE) and isinstance(resp, (HTMLResponse, RedirectResponse)):
             resp.set_cookie(SID_COOKIE, secrets.token_urlsafe(18), max_age=400 * 86400, httponly=True,
                             samesite="lax", secure=request.url.scheme == "https")
@@ -790,24 +966,10 @@ class Guard(BaseHTTPMiddleware):
         return resp
 
 
-async def login(request: Request):
-    nxt = request.query_params.get("next") or "/"
-    if request.method == "POST":
-        form = await request.form()
-        nxt = str(form.get("next") or "/")
-        if not nxt.startswith("/") or nxt.startswith("//"):
-            nxt = "/"
-        if TOKEN and hmac.compare_digest(str(form.get("token", "")), TOKEN):
-            resp = RedirectResponse(nxt, status_code=303)
-            set_auth_cookie(resp, request)
-            return resp
-        return page("Sign in", "<h1>Sign in</h1><p class='bad'>Wrong token.</p>"
-                    "<p><a href='javascript:history.back()'>Try again</a></p>", 401)
-    return page("Sign in", f"""<h1>Media Summarizer</h1><div class=card><form method=post id=f>
-<label for=t>Access token</label><input id=t name=token type=password autofocus autocomplete=current-password>
-<input type=hidden name=next id=n value="{html.escape(nxt)}"><p><button class=btn>Sign in</button></p></form>
-<p class=muted>The token is the <code>SUMMARIZER_TOKEN</code> set on the server. This browser stays signed in.</p>
-</div><script>document.getElementById('f').onsubmit=()=>{{document.getElementById('n').value+=location.hash}}</script>""")
+def own_job(request: Request):
+    """The job in the URL if it belongs to the signed-in user (others' jobs look like missing ones)."""
+    job = store.get(request.path_params["id"])
+    return job if job and job.get("owner") == CURRENT_USER.get() else None
 
 
 # --------------------------------------------------------------------------- pages and API
@@ -1123,7 +1285,7 @@ async def api_create(request: Request):
         inp = clean_input(await request.json())
     except (ValueError, json.JSONDecodeError) as e:
         return JSONResponse({"error": str(e)}, status_code=400)
-    job = store.create(inp)
+    job = store.create(inp, CURRENT_USER.get())
     return JSONResponse({"id": job["id"], "url": f"{base_url(request)}/jobs/{job['id']}"}, status_code=201)
 
 
@@ -1342,7 +1504,7 @@ async def api_upload(request: Request):
         ticket = take_ticket(request)
     except PermissionError as e:
         return JSONResponse({"error": str(e)}, status_code=403)
-    job = store.create(inp, enqueue=False)
+    job = store.create(inp, CURRENT_USER.get(), enqueue=False)
     try:
         stored, _, got = await receive_upload(request, store.dir(job["id"]))
         if ticket:
@@ -1359,7 +1521,7 @@ async def api_upload(request: Request):
 
 async def api_job_upload(request: Request):
     """Add a recording to a job whose download failed; the job keeps its title and link."""
-    job = store.get(request.path_params["id"])
+    job = own_job(request)
     if not job:
         return JSONResponse({"error": "not found"}, status_code=404)
     if job["status"] != "failed":
@@ -1385,7 +1547,7 @@ async def api_job_upload(request: Request):
 
 
 async def api_retry(request: Request):
-    job = store.get(request.path_params["id"])
+    job = own_job(request)
     if not job:
         return JSONResponse({"error": "not found"}, status_code=404)
     if request.headers.get("x-requested-with") != "summarizer":     # not from a form on another site
@@ -1408,11 +1570,11 @@ def public(job: dict) -> dict:
 
 
 async def api_list(request: Request):
-    return JSONResponse([{k: j[k] for k in ("id", "title", "status", "created")} for j in store.recent(100)])
+    return JSONResponse([{k: j[k] for k in ("id", "title", "status", "created")} for j in store.recent(100, CURRENT_USER.get())])
 
 
 async def api_job(request: Request):
-    job = store.get(request.path_params["id"])
+    job = own_job(request)
     if not job:
         return JSONResponse({"error": "not found"}, status_code=404)
     if request.method == "DELETE":
@@ -1458,7 +1620,7 @@ def download_buttons(job: dict) -> str:
 
 
 async def job_page(request: Request):
-    job = store.get(request.path_params["id"])
+    job = own_job(request)
     if not job:
         return app_page("Not found", "<h1>Not found</h1><p>That summary may have been deleted.</p>", code=404)
     jid = job["id"]
@@ -1545,7 +1707,7 @@ CONTENT_TYPES = {".md": "text/markdown; charset=utf-8", ".json": "application/js
 
 
 async def job_file(request: Request):
-    job = store.get(request.path_params["id"])
+    job = own_job(request)
     rel = request.path_params["path"]
     if not job or not re.fullmatch(r"(images/)?[\w.-]+", rel) or ".." in rel:
         return Response("Not found", status_code=404)
@@ -1563,13 +1725,16 @@ async def job_file(request: Request):
 
 
 async def healthz(request: Request):
-    return JSONResponse({"ok": True, "queued": store.queue.qsize()})
+    return JSONResponse({"ok": not SETUP_PROBLEM, "queued": store.queue.qsize(),
+                         **({"setup_needed": SETUP_PROBLEM} if SETUP_PROBLEM else {})})
 
 
 app = Starlette(
     routes=[
         Route("/", home),
-        Route("/login", login, methods=["GET", "POST"]),
+        Route("/signin", signin, methods=["GET", "POST"]),
+        Route("/signout", signout, methods=["POST"]),
+        Route("/login", lambda r: RedirectResponse("/", status_code=303)),
         Route("/bookmarklet", bookmarklet),
         Route("/submit", submit),
         Route("/healthz", healthz),
@@ -1627,10 +1792,11 @@ def main():
             except Exception as e:
                 print(job_id, "failed:", e)
         return
-    if HOST not in ("127.0.0.1", "localhost", "::1") and not TOKEN:
-        print("Warning: listening on the network without SUMMARIZER_TOKEN; anyone who can reach "
-              f"{HOST}:{PORT} can use it.", file=sys.stderr)
+    if SETUP_PROBLEM:
+        print(f"Setup needed: {SETUP_PROBLEM} Until it's fixed, every page shows a setup page.",
+              file=sys.stderr)
     store.load()
+    users.load()
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=janitor, daemon=True).start()
     print(f"Media Summarizer on http://{HOST}:{PORT}/  (data: {DATA}, LLM: {LLM_MODEL} at {API_BASE})",

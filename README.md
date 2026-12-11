@@ -117,10 +117,16 @@ uv pip install "transformers[audio] @ git+https://github.com/huggingface/transfo
 # Tested on a Ryzen AI Max+ 395 / Radeon 8060S (gfx1151): ~25 bf16 TFLOPS.
 uv pip install --reinstall-package torch --reinstall-package torchaudio \
     "torch==2.11.0+rocm7.2" "torchaudio==2.11.0+rocm7.2" --index-url https://download.pytorch.org/whl/rocm7.2
-sh deploy/install-service.sh        # systemd user service; creates ~/.config/media-summarizer/env with a random token
+sh deploy/install-service.sh        # systemd user service; creates ~/.config/media-summarizer/env
 ```
 
-The script prints a sign-in link, `http://<host>:8537/?token=…`. Open it once in each browser you'll use (a cookie keeps you signed in), then drag **📝 Summarize** from the top of the home page to the bookmarks bar (*How it works and how to install it* under it has per-browser steps). Your summaries are listed in a sidebar on every page, and each tab's icon shows the summary's status (amber running, green done, red failed).
+Set `SUMMARIZER_EMAIL_PATTERN` in that env file and restart (`systemctl --user restart media-summarizer`); until then every page shows a setup page saying what's missing. Open `http://<host>:8537/` and sign in with your email address, then drag **📝 Summarize** from the top of the home page to the bookmarks bar (*How it works and how to install it* under it has per-browser steps). Your summaries are listed in a sidebar on every page, and each tab's icon shows the summary's status (amber running, green done, red failed).
+
+**Accounts.** Signing in asks only for an email address. If the whole address (case-insensitive) matches `SUMMARIZER_EMAIL_PATTERN`, the account is created on first use and you go straight to your summaries; use the same address on another computer to see them there. Each summary belongs to the account that made it, and other accounts can't list, open, download, retry or delete it (to them it looks missing). The account menu at the top right shows who's signed in and has **Sign out**. Sessions are a signed cookie that lasts 400 days and survives restarts (the key is in `signing.key` in the data folder); removing an address from `users.json`, or changing the pattern so it no longer matches, signs that account out everywhere. Summaries made before accounts existed go to the first account created.
+
+Examples: `'[^@]+@example\.com'` (anyone at one domain) or `'you@example\.com|partner@example\.org'` (exact addresses). Keep the single quotes in the env file: systemd strips backslashes from unquoted values. A pattern that is missing, invalid, or so broad it accepts a made-up address like `nobody@example.invalid` (`.*`, `.+@.+`) is refused, and the service shows the setup page instead.
+
+> **No email verification.** Anyone who can reach the server and types an allowed address gets that account. That's reasonable on a home network with a tight pattern; a public service needs a sign-in link emailed to the address (or a real identity provider), rate limiting and HTTPS.
 
 **Upload pre-check** (on by default; `SUMMARIZER_UPLOAD_PRECHECK=0` turns it off). Uploads are screened for sexual content in two stages, and `/api/upload` only accepts a file with a ticket from the first:
 
@@ -134,7 +140,7 @@ The classifier is [Falconsai/nsfw_image_detection](https://huggingface.co/Falcon
 | Variable | Default | Purpose |
 |---|---|---|
 | `SUMMARIZER_HOST` / `SUMMARIZER_PORT` | `127.0.0.1` / `8537` | Listen address. Use `0.0.0.0` for the LAN |
-| `SUMMARIZER_TOKEN` | none | Shared secret for the UI and API (cookie after `?token=` sign-in, or `Authorization: Bearer`). **Set it whenever the service listens beyond localhost** |
+| `SUMMARIZER_EMAIL_PATTERN` | **required** | Regular expression the whole email address must match to sign in (see Accounts). Without a usable one the service shows a setup page |
 | `SUMMARIZER_PUBLIC_URL` | as browsed | Base URL baked into the bookmarklet |
 | `SUMMARY_API_BASE`, `SUMMARY_MODEL`, `SUMMARY_API_KEY`, `SUMMARY_EFFORT` | Ollama, `qwen3.8:27b` | Summary model (any OpenAI-compatible server) |
 | `SUMMARIZER_ASR_MODEL` | `full` | `nano` or `full` speech model |
@@ -142,7 +148,7 @@ The classifier is [Falconsai/nsfw_image_detection](https://huggingface.co/Falcon
 | `SUMMARIZER_MAX_UPLOAD_MB` | `4096` | Largest file upload |
 | `SUMMARIZER_UPLOAD_PRECHECK` | `1` | Screen uploads (see above); `0` to turn off |
 | `SUMMARIZER_NSFW_MODEL`, `SUMMARIZER_NSFW_LABELS`, `SUMMARIZER_NSFW_THRESHOLD`, `SUMMARIZER_NSFW_MIN_FRAMES` | Falconsai model, `nsfw,porn,hentai`, `0.8`, `2` | Classifier, which of its labels count as unsafe, the score that flags a frame, and how many flagged frames reject a file |
-| `SUMMARIZER_SIGNING_KEY` | random per start | Key for upload tickets (tickets last 15 minutes, so a per-start key is fine) |
+| `SUMMARIZER_SIGNING_KEY` | generated, saved in the data folder | Key for sign-in cookies and upload tickets. Changing it signs everyone out |
 | `SUMMARIZER_DATA`, `SUMMARIZER_KEEP_DAYS` | `~/.local/share/media-summarizer`, `30` | Job storage and retention |
 | `SUMMARIZER_YTDLP_JS_RUNTIME`, `SUMMARIZER_YTDLP_COOKIES` | first of deno/node/bun; none | yt-dlp JavaScript runtime (needed for YouTube) and optional cookies file |
 
