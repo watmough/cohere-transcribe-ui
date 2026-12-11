@@ -91,6 +91,50 @@ sudo systemctl edit ollama   # add: [Service]  Environment="OLLAMA_CONTEXT_LENGT
 
 On an AMD Ryzen AI Max (Strix Halo) box, Qwen 3.8 27B takes about 2-3 minutes to summarize a 20-minute meeting (~6K prompt tokens, ~4K output tokens including reasoning).
 
+## Summarize service and bookmarklet
+
+`service.py` puts both scripts behind a small web service for your home network. A **bookmarklet** in any browser (Chrome, Edge, Firefox, Safari, including on iPhone and iPad) sends it whatever you're looking at:
+
+- **selected text** → summarized directly;
+- a **playing video or audio** → its page (or the media file itself) is downloaded, transcribed and summarized, with key-moment screenshots;
+- otherwise the **page URL** → a video site (anything yt-dlp handles, e.g. YouTube) is treated as media, and any other page has its article text extracted and summarized.
+
+A new tab shows progress, then the report with links to the **Markdown** (images embedded), **JSON**, **PDF**, transcript (`.json`, `.srt`, `.txt`) and an HTML view. Jobs run one at a time and survive restarts.
+
+**Install** on the machine with the GPU (Linux shown; macOS works the same apart from the systemd step):
+
+```bash
+git clone -b feature/summary-service https://github.com/watmough/cohere-transcribe-ui.git && cd cohere-transcribe-ui
+uv venv --python=3.13
+uv pip install torch --index-url https://download.pytorch.org/whl/rocm7.2   # AMD; or cu128 (NVIDIA) / plain torch (Mac, CPU)
+uv pip install "transformers[audio] @ git+https://github.com/huggingface/transformers" -r requirements-service.txt
+sh deploy/install-service.sh        # systemd user service; creates ~/.config/media-summarizer/env with a random token
+```
+
+The script prints a sign-in link, `http://<host>:8790/?token=…`. Open it once in each browser you'll use (a cookie keeps you signed in), then open `/bookmarklet` and drag **📝 Summarize** to the bookmarks bar.
+
+**Configuration** is only through environment variables, kept in `~/.config/media-summarizer/env` (mode 600, outside the repo). [`deploy/media-summarizer.env.example`](deploy/media-summarizer.env.example) documents them all:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SUMMARIZER_HOST` / `SUMMARIZER_PORT` | `127.0.0.1` / `8790` | Listen address. Use `0.0.0.0` for the LAN |
+| `SUMMARIZER_TOKEN` | none | Shared secret for the UI and API (cookie after `?token=` sign-in, or `Authorization: Bearer`). **Set it whenever the service listens beyond localhost** |
+| `SUMMARIZER_PUBLIC_URL` | as browsed | Base URL baked into the bookmarklet |
+| `SUMMARY_API_BASE`, `SUMMARY_MODEL`, `SUMMARY_API_KEY`, `SUMMARY_EFFORT` | Ollama, `qwen3.8:27b` | Summary model (any OpenAI-compatible server) |
+| `SUMMARIZER_ASR_MODEL` | `full` | `nano` or `full` speech model |
+| `SUMMARIZER_MAX_MINUTES` | `180` | Longest media accepted |
+| `SUMMARIZER_DATA`, `SUMMARIZER_KEEP_DAYS` | `~/.local/share/media-summarizer`, `30` | Job storage and retention |
+| `SUMMARIZER_YTDLP_JS_RUNTIME`, `SUMMARIZER_YTDLP_COOKIES` | first of deno/node/bun; none | yt-dlp JavaScript runtime (needed for YouTube) and optional cookies file |
+
+**API**: `POST /api/jobs` with JSON `{"url": …}` or `{"selection": …, "url": …}` (optional `context`, `glossary`), then `GET /api/jobs/{id}` until `status` is `done`; files are at `/jobs/{id}/files/{name}`.
+
+**Notes and limits**
+- The bookmarklet opens a new tab and passes the page URL, title, playback position and selection in the URL *fragment*, which browsers never send to the server, so nothing ends up in logs or proxies. The new tab then submits it with a same-origin `POST`. That avoids the mixed-content and CORS blocks a bookmarklet on an HTTPS page would hit when calling an HTTP LAN service directly.
+- Videos inside cross-site embeds (e.g. a YouTube player in a blog post) aren't visible to the bookmarklet, so open the video's own page. The server can't fetch pages behind a sign-in; select the text instead.
+- Reports are rendered with raw HTML disabled and served with a no-script Content Security Policy, because summaries of arbitrary pages are untrusted text.
+- **Terms of service:** downloading from YouTube and some other sites is against their terms except where they offer a download. This is a personal tool; check the terms of the sites you use it with, and don't expose it publicly.
+- Fedora's `ffmpeg-free` can't decode HEVC, so screenshots from iPhone videos are skipped; the audio still works. Install `ffmpeg` from RPM Fusion for HEVC.
+
 ## Worked example: transcribe a talk, summarize it with a local LLM
 
 As an end-to-end test, the two scripts were run on Erik Meijer's talk [*The AI Chop Shop: Everything You Ship Will Be Stolen*](https://youtu.be/JCUUAS0cEDc) (AI Native Dev, 33 min). Transcription and summary both ran locally. The result is **[examples/erik-meijer-ai-chop-shop.md](examples/erik-meijer-ai-chop-shop.md)**: a summary, timestamped key points, follow-ups, open questions and quotes, plus 8 slide screenshots (stored as JPEGs in `examples/erik-meijer-ai-chop-shop/`, because GitHub won't display base64-embedded images).

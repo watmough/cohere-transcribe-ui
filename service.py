@@ -67,6 +67,7 @@ MAX_MINUTES = float(env("SUMMARIZER_MAX_MINUTES", "180"))
 KEEP_DAYS = float(env("SUMMARIZER_KEEP_DAYS", "30"))
 KEEP_MEDIA = env("SUMMARIZER_KEEP_MEDIA", "0") == "1"
 YTDLP_COOKIES = env("SUMMARIZER_YTDLP_COOKIES")      # optional cookies.txt for sites that need sign-in
+YTDLP_JS = env("SUMMARIZER_YTDLP_JS_RUNTIME")        # deno/node/bun for YouTube; default: first found
 MAX_TEXT = 150_000                                   # characters of page/selection text sent to the model
 JOBS = DATA / "jobs"
 JOB_ID = re.compile(r"^[0-9a-f]{12}$")
@@ -172,6 +173,9 @@ def ydl_opts(**extra) -> dict:
     opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "noprogress": True}
     if YTDLP_COOKIES:
         opts["cookiefile"] = YTDLP_COOKIES
+    runtime = YTDLP_JS or next((r for r in ("deno", "node", "bun") if shutil.which(r)), None)
+    if runtime:
+        opts["js_runtimes"] = {runtime: {}}
     opts.update(extra)
     return opts
 
