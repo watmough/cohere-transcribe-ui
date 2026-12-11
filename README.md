@@ -96,7 +96,7 @@ On an AMD Ryzen AI Max (Strix Halo) box, Qwen 3.8 27B takes about 2-3 minutes to
 `service.py` puts both scripts behind a small web service for your home network. A **bookmarklet** in any browser (Chrome, Edge, Firefox, Safari, including on iPhone and iPad) sends it whatever you're looking at:
 
 - **selected text** → summarized directly;
-- a **playing video or audio** → its page (or the media file itself) is downloaded, transcribed and summarized, with key-moment screenshots;
+- a **playing video or audio** → its page (or the media file itself) is downloaded, transcribed and summarized, with key-moment screenshots (repeats, such as a podcast's still image, are left out);
 - otherwise the **page URL** → a video site (anything yt-dlp handles, e.g. YouTube) is treated as media, and any other page has its article text extracted and summarized;
 - a page with **no web address the server can open** (e.g. a video file opened in the browser) → an upload page.
 
@@ -120,7 +120,7 @@ uv pip install --reinstall-package torch --reinstall-package torchaudio \
 sh deploy/install-service.sh        # systemd user service; creates ~/.config/media-summarizer/env with a random token
 ```
 
-The script prints a sign-in link, `http://<host>:8537/?token=…`. Open it once in each browser you'll use (a cookie keeps you signed in), then open `/bookmarklet` and drag **📝 Summarize** to the bookmarks bar.
+The script prints a sign-in link, `http://<host>:8537/?token=…`. Open it once in each browser you'll use (a cookie keeps you signed in), then drag **📝 Summarize** from the top of the home page to the bookmarks bar (*How it works and how to install it* under it has per-browser steps). Your summaries are listed in a sidebar on every page, and each tab's icon shows the summary's status (amber running, green done, red failed).
 
 **Upload pre-check** (on by default; `SUMMARIZER_UPLOAD_PRECHECK=0` turns it off). Uploads are screened for sexual content in two stages, and `/api/upload` only accepts a file with a ticket from the first:
 

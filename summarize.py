@@ -217,27 +217,65 @@ def best_frame_time(video: pathlib.Path, t: float, duration: float) -> float:
     return max(candidates, key=lambda c: sharpness(video, c))
 
 
+SAME_PICTURE = 0.9     # edge correlation above which two screenshots count as the same picture
+
+
+def _edge_signature(jpeg: bytes):
+    """Unit-length edge map of a small greyscale copy: compares layout and text, ignores colour
+    shifts, slow pans and animated details. Measured: a podcast's static card scores >= 0.94
+    against itself across the episode; different slides from one talk score <= 0.77."""
+    import io
+    import numpy as np
+    from PIL import Image, ImageFilter
+    im = Image.open(io.BytesIO(jpeg)).convert("L")
+    im = im.resize((128, max(1, round(im.height * 128 / im.width)))).filter(ImageFilter.FIND_EDGES)
+    a = np.asarray(im, dtype=float)
+    return a / (np.linalg.norm(a) + 1e-9)
+
+
+def drop_repeats(jpegs: dict) -> dict:
+    """Keep a screenshot only if it looks different from every one kept before it, so a podcast
+    with a still image gets one picture rather than the same one at every key moment."""
+    try:
+        kept, sigs = {}, []
+        for i, jpeg in jpegs.items():
+            sig = _edge_signature(jpeg)
+            if all(sig.shape != s.shape or float((sig * s).sum()) < SAME_PICTURE for s in sigs):
+                kept[i] = jpeg
+                sigs.append(sig)
+        if len(kept) < len(jpegs):
+            print(f"  {len(jpegs) - len(kept)} of {len(jpegs)} screenshots dropped as repeats", file=sys.stderr)
+        return kept
+    except ImportError:        # Pillow not installed: keep them all
+        return jpegs
+
+
 def screenshots(video: pathlib.Path, summary: dict, duration: float, width: int = 1024,
                 image_dir=None, out_dir: pathlib.Path = pathlib.Path(".")) -> dict:
     """Grab the sharpest frame near each key moment. Returns {moment index: image URL}:
-    base64 data URLs, or (with image_dir) paths relative to out_dir of JPEG files written there."""
-    images = {}
-    for i, m in enumerate(summary.get("key_moments", [])):
+    base64 data URLs, or (with image_dir) paths relative to out_dir of JPEG files written there.
+    Screenshots that repeat an earlier one (e.g. a podcast's still image) are left out."""
+    grabbed = {}
+    moments = summary.get("key_moments", [])
+    for i, m in enumerate(moments):
         try:
             t = best_frame_time(video, parse_time(m["time"]), duration)
             jpeg = grab(video, t, width)
             if not jpeg:
                 raise ValueError("no frame")
-            if image_dir:
-                name = f"{i + 1:02}-{fmt_time(parse_time(m['time'])).replace(':', '-')}.jpg"
-                (out_dir / image_dir).mkdir(parents=True, exist_ok=True)
-                (out_dir / image_dir / name).write_bytes(jpeg)
-                images[i] = f"{pathlib.PurePosixPath(image_dir) / name}".replace(" ", "%20")
-            else:
-                images[i] = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+            grabbed[i] = jpeg
             print(f"  screenshot {i + 1}: {m['time']} -> {fmt_time(t)}", file=sys.stderr)
         except (subprocess.CalledProcessError, ValueError, KeyError) as e:
             print(f"  skipped screenshot for {m.get('time')}: {e}", file=sys.stderr)
+    images = {}
+    for i, jpeg in drop_repeats(grabbed).items():
+        if image_dir:
+            name = f"{i + 1:02}-{fmt_time(parse_time(moments[i]['time'])).replace(':', '-')}.jpg"
+            (out_dir / image_dir).mkdir(parents=True, exist_ok=True)
+            (out_dir / image_dir / name).write_bytes(jpeg)
+            images[i] = f"{pathlib.PurePosixPath(image_dir) / name}".replace(" ", "%20")
+        else:
+            images[i] = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
     return images
 
 

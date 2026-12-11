@@ -559,6 +559,22 @@ CSS = """
 * { box-sizing: border-box; }
 body { font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: var(--fg);
        background: var(--bg); margin: 0 auto; max-width: 860px; padding: 24px 16px 64px; }
+body.app { max-width: none; padding: 0; display: flex; min-height: 100vh; }
+.side { width: 290px; flex: none; border-right: 1px solid var(--line); background: var(--card);
+        position: sticky; top: 0; height: 100vh; overflow-y: auto; padding: 16px 10px; }
+.side .brand { display: block; font-weight: 700; color: var(--fg); text-decoration: none; padding: 0 8px 10px; }
+.side .new { display: block; text-align: center; margin: 0 4px 12px; }
+.side nav a { display: flex; gap: 8px; padding: 6px 8px; border-radius: 8px; color: var(--fg); text-decoration: none;
+              font-size: .9rem; line-height: 1.3; }
+.side nav a:hover { background: var(--bg); } .side nav a.cur { background: var(--bg); font-weight: 600; }
+.side nav .t { flex: 1; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.side nav .d { color: var(--muted); font-size: .78rem; white-space: nowrap; }
+.side .empty { padding: 6px 8px; }
+main { flex: 1; min-width: 0; padding: 24px 28px 64px; max-width: 980px; }
+@media (max-width: 760px) { body.app { display: block; } .side { width: auto; height: auto; max-height: 38vh;
+        position: static; border-right: 0; border-bottom: 1px solid var(--line); } main { padding: 18px 14px 48px; } }
+.bmrow { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 4px 0 18px; }
+.bmrow details { flex-basis: 100%; } .bmrow details[open] { margin-top: 6px; }
 a { color: var(--accent); }
 h1 { font-size: 1.6rem; line-height: 1.25; margin: 0 0 12px; }
 h2 { font-size: 1.2rem; margin: 28px 0 8px; } h3 { font-size: 1.05rem; margin: 20px 0 6px; }
@@ -600,14 +616,88 @@ code { word-break: break-all; }
 """
 
 
-def report_page(title: str, body: str, pdf: bool = False) -> str:
+def report_page(title: str, body: str, pdf: bool = False, head: str = "", body_class: str = "") -> str:
     return (f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' "
-            f"content='width=device-width, initial-scale=1'><title>{html.escape(title)}</title>"
-            f"<style>{PDF_CSS if pdf else CSS}</style></head><body>{body}</body></html>")
+            f"content='width=device-width, initial-scale=1'><title>{html.escape(title)}</title>{head}"
+            f"<style>{PDF_CSS if pdf else CSS}</style></head>"
+            f"<body{f' class={body_class}' if body_class else ''}>{body}</body></html>")
+
+
+ICON_COLORS = {"queued": "#d4a017", "uploading": "#d4a017", "running": "#d4a017", "done": "#1f9d55",
+               "failed": "#d64541"}
+_icons: dict[str, bytes] = {}
+
+
+def icon_png(status: str) -> bytes:
+    """32px favicon: a page of text, plus a status dot on job pages. PNG because Safari ignores SVG
+    favicons. Drawn large and scaled down for smooth edges."""
+    if status not in _icons:
+        from PIL import Image, ImageDraw
+        s = 128
+        im = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        d.rounded_rectangle((14, 4, 114, 124), radius=16, fill="#0a66c2")
+        for y, w in ((30, 70), (52, 70), (74, 70), (96, 44)):
+            d.rounded_rectangle((30, y, 30 + w, y + 10), radius=5, fill="white")
+        if status in ICON_COLORS:
+            d.ellipse((66, 66, 126, 126), fill=ICON_COLORS[status], outline="white", width=8)
+        buf = __import__("io").BytesIO()
+        im.resize((32, 32), Image.Resampling.LANCZOS).save(buf, "PNG")
+        _icons[status] = buf.getvalue()
+    return _icons[status]
+
+
+async def icon(request: Request):
+    status = request.path_params["status"]
+    if status != "app" and status not in ICON_COLORS:
+        return Response("Not found", status_code=404)
+    return Response(icon_png(status), media_type="image/png", headers={"Cache-Control": "max-age=86400"})
+
+
+def icon_link(status: str = "app") -> str:
+    return f"<link rel=icon id=favicon type=image/png href='/icons/{status}.png'>"
 
 
 def page(title: str, body: str, status: int = 200) -> HTMLResponse:
-    return HTMLResponse(report_page(title, body), status_code=status)
+    return HTMLResponse(report_page(title, body, head=icon_link()), status_code=status)
+
+
+def sidebar(current: str = None) -> str:
+    items = "".join(
+        f"<a href='/jobs/{j['id']}' data-id='{j['id']}'{' class=cur' if j['id'] == current else ''}>"
+        f"<span class=s>{STATUS_ICON.get(j['status'], '')}</span><span class=t>{html.escape(str(j['title'])[:160])}</span>"
+        f"<span class=d>{time.strftime('%d %b', time.localtime(j['created']))}</span></a>"
+        for j in store.recent(200)) or "<p class='muted empty'>No summaries yet.</p>"
+    return (f"<aside class=side><a class=brand href='/'>📝 Media Summarizer</a>"
+            f"<a class='btn new' href='/'>+ New summary</a><nav id=jobs>{items}</nav></aside>")
+
+
+# Keeps the sidebar's status icons and titles current while anything is queued or running.
+SIDEBAR_JS = """
+(() => {
+  const icons = %s;
+  const tick = async () => {
+    const r = await fetch('/api/jobs'); if (!r.ok) return;
+    const jobs = await r.json();
+    const nav = document.getElementById('jobs');
+    for (const j of jobs) {
+      const a = nav.querySelector('[data-id="' + j.id + '"]');
+      if (!a) { if (!nav.querySelector('[data-id]')) nav.innerHTML = ''; location.pathname === '/' && location.reload(); continue; }
+      a.querySelector('.s').textContent = icons[j.status] || '';
+      a.querySelector('.t').textContent = j.title;
+    }
+    if (jobs.some(j => ['queued', 'running', 'uploading'].includes(j.status))) setTimeout(tick, 4000);
+  };
+  if (document.querySelector('#jobs [data-id]')) tick();
+})();
+"""
+
+
+def app_page(title: str, body: str, current: str = None, status: str = "app", code: int = 200) -> HTMLResponse:
+    """The app layout: summaries in a sidebar on the left, the page on the right."""
+    body = (f"{sidebar(current)}<main>{body}</main>"
+            f"<script>{SIDEBAR_JS % json.dumps(STATUS_ICON)}</script>")
+    return HTMLResponse(report_page(title, body, head=icon_link(status), body_class="app"), status_code=code)
 
 
 def base_url(request: Request) -> str:
@@ -637,7 +727,7 @@ def set_auth_cookie(resp: Response, request: Request):
 class Guard(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
-        if path in ("/login", "/healthz", "/favicon.ico") or authorized(request):
+        if path in ("/login", "/healthz", "/favicon.ico") or path.startswith("/icons/") or authorized(request):
             resp = await call_next(request)
         elif TOKEN and hmac.compare_digest(request.query_params.get("token", ""), TOKEN):
             # ?token=... once per browser: remember it in a cookie and drop it from the address bar
@@ -855,14 +945,8 @@ STATUS_ICON = {"uploading": "⬆️", "queued": "⏳", "running": "⚙️", "don
 
 
 async def home(request: Request):
-    rows = "".join(
-        f"<tr><td>{STATUS_ICON.get(j['status'], '')}</td><td><a href='/jobs/{j['id']}'>"
-        f"{html.escape(str(j['title'])[:120])}</a></td><td class=muted>"
-        f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(j['created']))}</td></tr>"
-        for j in store.recent(30)) or "<tr><td colspan=3 class=muted>No summaries yet.</td></tr>"
-    return page("Media Summarizer", f"""<h1>Media Summarizer</h1>
-<p class=muted>Summarize a video, a web page or some text. Install the
-<a href="/bookmarklet">bookmarklet</a> to send whatever you're watching or reading in one click.</p>
+    return app_page("Media Summarizer", f"""<h1>New summary</h1>
+{bookmarklet_row(base_url(request))}
 <div class=card><form id=f>
 <label for=u>URL (video, podcast or web page)</label><input id=u type=url placeholder="https://...">
 <label for=s>…or paste text</label><textarea id=s></textarea>
@@ -871,7 +955,6 @@ async def home(request: Request):
 <label for=c>Context (what is this?)</label><input id=c placeholder="e.g. weekly team meeting about the Q3 launch">
 <label for=g>Glossary (names and terms to spell correctly)</label><input id=g placeholder="e.g. Kubernetes, Ana Ruiz, SEG-Y">
 </details><p><button class=btn>Summarize</button> <span id=err class=bad></span></p></form></div>
-<h2>Recent</h2><table>{rows}</table>
 <script>
 document.getElementById('f').onsubmit = async e => {{
   e.preventDefault();
@@ -902,19 +985,18 @@ if(!w)alert('Allow pop-ups for this site to use Summarize.')})()""" % json.dumps
     return "javascript:" + urllib.parse.quote(re.sub(r"\n", "", js), safe="(){}[]=>,;:'!.|&+/*?-_~")
 
 
-async def bookmarklet(request: Request):
-    origin = base_url(request)
+def bookmarklet_row(origin: str) -> str:
     js = bookmarklet_js(origin)
-    return page("Bookmarklet", f"""<h1>Install the bookmarklet</h1>
-<p>Drag this button to your bookmarks bar:</p>
-<p><a class=bm href="{html.escape(js)}" onclick="alert('Drag me to your bookmarks bar instead of clicking.');return false">📝 Summarize</a></p>
-<p class=muted>It sends this server, <code>{html.escape(origin)}</code>: the <b>selected text</b> if you've
+    return f"""<div class=bmrow><a class=bm href="{html.escape(js)}" title="Drag to your bookmarks bar"
+onclick="alert('Drag this to your bookmarks bar, then click it on any page you want summarized.');return false">📝 Summarize</a>
+<span class=muted>Bookmarklet: drag it to your bookmarks bar, then click it on any video or page.</span>
+<details><summary class=muted>How it works and how to install it</summary><div class=card>
+<p>It sends this server, <code>{html.escape(origin)}</code>: the <b>selected text</b> if you've
 selected some, otherwise the <b>video or audio that's playing</b> (with its page URL and position),
 otherwise the <b>page URL</b>. A new tab shows progress and then links to the Markdown, JSON and PDF.
 On a page with no web address the server can open (a local file, for example) it opens an upload page
 instead.</p>
-<h2>Browser notes</h2>
-<div class=card>
+<h3>Installing it</h3>
 <p><b>Chrome, Edge, Brave:</b> show the bookmarks bar (Ctrl/⌘+Shift+B), then drag the button onto it.</p>
 <p><b>Firefox:</b> show the bookmarks toolbar (Ctrl/⌘+Shift+B), then drag the button onto it.</p>
 <p><b>Safari (macOS):</b> show the Favorites bar (⌘+Shift+B) and drag the button onto it. If Safari won't
@@ -923,14 +1005,16 @@ the code below.</p>
 <p><b>Safari / Chrome on iPhone or iPad:</b> bookmark any page, edit the bookmark, and replace its address
 with the code below.</p>
 <p><b>Pop-ups:</b> the bookmarklet opens a new tab; if the browser blocks it, allow pop-ups for that site.</p>
-</div>
-<label>Bookmarklet code <button class="btn secondary" onclick="navigator.clipboard.writeText(document.getElementById('code').textContent);this.textContent='Copied'">Copy</button></label>
+<label>Bookmarklet code <button class="btn secondary" type=button onclick="navigator.clipboard.writeText(document.getElementById('code').textContent);this.textContent='Copied'">Copy</button></label>
 <pre id=code>{html.escape(js)}</pre>
 <p class=muted>Bookmarklets don't run on the browser's own pages (new tab, settings, the PDF viewer in some
 browsers). Limits: videos inside cross-site embeds (e.g. a YouTube player embedded in a blog) aren't
 visible to the bookmarklet; open the video on its own page. Pages behind a sign-in can't be fetched by the
-server; select the text and use the bookmarklet on the selection instead.</p>
-<p><a href="/">← Home</a></p>""")
+server; select the text and use the bookmarklet on the selection instead.</p></div></details></div>"""
+
+
+async def bookmarklet(request: Request):
+    return RedirectResponse("/", status_code=301)       # the bookmarklet now lives on the home page
 
 
 async def submit(request: Request):
@@ -1300,7 +1384,7 @@ async def api_job(request: Request):
 async def job_page(request: Request):
     job = store.get(request.path_params["id"])
     if not job:
-        return page("Not found", "<h1>Not found</h1><p><a href='/'>Home</a></p>", 404)
+        return app_page("Not found", "<h1>Not found</h1><p>That summary may have been deleted.</p>", code=404)
     jid = job["id"]
     inp = job["input"]
     src = inp.get("url")
@@ -1310,8 +1394,7 @@ async def job_page(request: Request):
     if src and inp.get("upload_name"):
         src_html += f" · uploaded file: {html.escape(inp['upload_name'])}"
     at = f" · watching at {fmt(inp['at'])}" if inp.get("at") else ""
-    return page(job["title"], f"""<p><a href="/">← All summaries</a></p>
-<h1 id=title>{html.escape(str(job['title']))}</h1><p class=muted>{src_html}{at}</p>
+    return app_page(job["title"], f"""<h1 id=title>{html.escape(str(job['title']))}</h1><p class=muted>{src_html}{at}</p>
 <div class=card id=status><b id=stage>{html.escape(job['stage'])}</b> <span id=detail class=muted></span>
 <progress id=prog max=1 value="{job['progress']}"></progress><p id=err class=bad></p>
 <button class="btn secondary" type=button id=again style="display:none">Try again</button>
@@ -1331,6 +1414,9 @@ async function poll() {{
   const r = await fetch('/api/jobs/' + id); if (!r.ok) return;
   const j = await r.json();
   document.getElementById('title').textContent = j.title;
+  document.getElementById('favicon').href = '/icons/' + j.status + '.png';
+  const cur = document.querySelector('#jobs [data-id="' + id + '"]');
+  if (cur) {{ cur.querySelector('.s').textContent = {json.dumps(STATUS_ICON)}[j.status] || ''; cur.querySelector('.t').textContent = j.title; }}
   document.title = j.title;
   let stage = j.stage;
   if (j.status === 'queued' && j.queue_position) stage += ' (' + j.queue_position + ' ahead)';
@@ -1379,7 +1465,7 @@ document.getElementById('del').onclick = async () => {{
   const r = await fetch('/api/jobs/' + id, {{method: 'DELETE'}}); if (r.ok) location.href = '/';
 }};
 poll();
-</script>""")
+</script>""", current=jid, status=job["status"])
 
 
 CONTENT_TYPES = {".md": "text/markdown; charset=utf-8", ".json": "application/json", ".pdf": "application/pdf",
@@ -1416,6 +1502,7 @@ app = Starlette(
         Route("/bookmarklet", bookmarklet),
         Route("/submit", submit),
         Route("/healthz", healthz),
+        Route("/icons/{status}.png", icon),
         Route("/api/jobs", api_create, methods=["POST"]),
         Route("/api/jobs", api_list, methods=["GET"]),
         Route("/api/upload", api_upload, methods=["POST"]),
