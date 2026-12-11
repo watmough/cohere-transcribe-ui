@@ -96,7 +96,7 @@ On an AMD Ryzen AI Max (Strix Halo) box, Qwen 3.8 27B takes about 2-3 minutes to
 `service.py` puts both scripts behind a small web service for your home network. A **bookmarklet** in any browser (Chrome, Edge, Firefox, Safari, including on iPhone and iPad) sends it whatever you're looking at:
 
 - **selected text** → summarized directly;
-- a **playing video or audio** → its page (or the media file itself) is downloaded, transcribed and summarized, with key-moment screenshots (repeats, such as a podcast's still image, are left out);
+- a **playing video or audio** → its page (or the media file itself) is downloaded, transcribed and summarized, with key-moment screenshots (repeats, such as a podcast's still image, are left out). The model also picks a headline quote; the frame at that moment becomes a cover picture beside the summary, and quotes come before the key points;
 - otherwise the **page URL** → a video site (anything yt-dlp handles, e.g. YouTube) is treated as media, and any other page has its article text extracted and summarized;
 - a page with **no web address the server can open** (e.g. a video file opened in the browser) → an upload page.
 
@@ -145,6 +145,8 @@ The classifier is [Falconsai/nsfw_image_detection](https://huggingface.co/Falcon
 | `SUMMARIZER_SIGNING_KEY` | random per start | Key for upload tickets (tickets last 15 minutes, so a per-start key is fine) |
 | `SUMMARIZER_DATA`, `SUMMARIZER_KEEP_DAYS` | `~/.local/share/media-summarizer`, `30` | Job storage and retention |
 | `SUMMARIZER_YTDLP_JS_RUNTIME`, `SUMMARIZER_YTDLP_COOKIES` | first of deno/node/bun; none | yt-dlp JavaScript runtime (needed for YouTube) and optional cookies file |
+
+**Re-rendering:** `python service.py --rerender all` (or job IDs) rebuilds finished summaries' Markdown, HTML and PDF from their saved files, e.g. after upgrading, without downloading or calling the model again; restart the service afterwards.
 
 **API**: `POST /api/jobs` with JSON `{"url": …}` or `{"selection": …, "url": …}` (optional `context`, `glossary`), then `GET /api/jobs/{id}` until `status` is `done`; files are at `/jobs/{id}/files/{name}`. Uploads: `POST /api/upload` with the file as the raw body and an `X-Summarizer-Upload` header holding URL-encoded JSON (`name`, optional `url`, `title`, `context`, `glossary`); with the pre-check on, first `POST /api/precheck` (`sha256`, `size`, `duration`, `video`), then `POST /api/precheck/{challenge}/frames` with base64 JPEGs at the returned `times`, and send the returned ticket as `X-Upload-Ticket`; `POST /api/jobs/{id}/upload` adds a file to a failed job. A failed job's `error_kind` (`blocked`, `signin`, `geo`, `unsupported`, `download`, `decode`) says why; `POST /api/jobs/{id}/retry` (header `X-Requested-With: summarizer`) runs it again.
 

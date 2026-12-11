@@ -573,6 +573,17 @@ body.app { max-width: none; padding: 0; display: flex; min-height: 100vh; }
 main { flex: 1; min-width: 0; padding: 24px 28px 64px; max-width: 980px; }
 @media (max-width: 760px) { body.app { display: block; } .side { width: auto; height: auto; max-height: 38vh;
         position: static; border-right: 0; border-bottom: 1px solid var(--line); } main { padding: 18px 14px 48px; } }
+img[alt="Cover"] { float: left; width: 44%; max-width: 440px; margin: 6px 22px 10px 0; }
+h2 { clear: both; }
+@media (max-width: 600px) { img[alt="Cover"] { float: none; width: 100%; max-width: none; margin: 0 0 12px; } }
+.bar { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; padding: 0 0 12px;
+       border-bottom: 1px solid var(--line); font-size: .95rem; }
+.bar a { text-decoration: none; } .bar a:hover { text-decoration: underline; }
+.bar .crumb { font-weight: 600; margin-right: 8px; }
+.bar .grp { color: var(--muted); } .bar .grp a { margin-left: 8px; }
+.bar .end { margin-left: auto; color: var(--muted); font-size: .85rem; }
+.linkbtn { background: none; border: 0; padding: 0; font: inherit; color: var(--bad); cursor: pointer; margin-left: 10px; }
+iframe.report { display: block; width: 100%; border: 0; min-height: 60vh; }
 .bmrow { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin: 4px 0 18px; }
 .bmrow details { flex-basis: 100%; } .bmrow details[open] { margin-top: 6px; }
 a { color: var(--accent); }
@@ -613,6 +624,7 @@ h1 { font-size: 18pt; } h2 { font-size: 13pt; margin-top: 16pt; } h3 { font-size
 img { max-width: 100%; border: 1px solid #ccc; } blockquote { color: #444; border-left: 2pt solid #ccc;
       margin-left: 0; padding-left: 8pt; } .fulltext { white-space: pre-wrap; font-size: 9pt; }
 code { word-break: break-all; }
+img[alt="Cover"] { float: left; width: 45%; margin: 2pt 12pt 6pt 0; } h2 { clear: both; }
 """
 
 
@@ -1394,22 +1406,28 @@ async def job_page(request: Request):
     if src and inp.get("upload_name"):
         src_html += f" · uploaded file: {html.escape(inp['upload_name'])}"
     at = f" · watching at {fmt(inp['at'])}" if inp.get("at") else ""
-    return app_page(job["title"], f"""<h1 id=title>{html.escape(str(job['title']))}</h1><p class=muted>{src_html}{at}</p>
+    return app_page(job["title"], f"""<nav class=bar id=bar style="display:none"></nav>
+<div id=head><h1 id=title>{html.escape(str(job['title']))}</h1><p class=muted>{src_html}{at}</p></div>
 <div class=card id=status><b id=stage>{html.escape(job['stage'])}</b> <span id=detail class=muted></span>
 <progress id=prog max=1 value="{job['progress']}"></progress><p id=err class=bad></p>
 <button class="btn secondary" type=button id=again style="display:none">Try again</button>
 <details id=tech style="display:none"><summary class=muted>Technical details</summary><pre id=techtext></pre></details></div>
 {fallback_panel(job)}
-<div id=links></div>
-<iframe id=report title="Summary report" style="display:none;width:100%;height:80vh;border:1px solid var(--line);border-radius:10px" sandbox="allow-same-origin"></iframe>
+<iframe id=report class=report title="Summary report" style="display:none" sandbox="allow-same-origin"></iframe>
 <p><button class="btn secondary" id=del style="display:none">Delete this summary</button></p>
 <script>
 const id = {json.dumps(jid)};
 let fallbackReady = false;
 {upload_js()}
-const labels = {{'summary.pdf': 'PDF', 'summary.md': 'Markdown', 'summary.json': 'Summary JSON',
-  'transcript.json': 'Transcript JSON', 'transcript.srt': 'Subtitles (SRT)', 'transcript.txt': 'Transcript text',
-  'source.txt': 'Source text', 'report.html': 'Open report'}};
+// Download links, grouped; files a job doesn't have are left out.
+const groups = [['Download', [['summary.md', 'Markdown'], ['summary.pdf', 'PDF'], ['summary.json', 'JSON']]],
+                ['Transcript', [['transcript.txt', 'text'], ['transcript.srt', 'SRT'], ['transcript.json', 'JSON']]],
+                ['Source', [['source.txt', 'text']]]];
+const esc = s => String(s).replace(/[&<>"']/g, c => ({{'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}})[c]);
+function fit() {{        // let the page scroll, not the frame
+  const fr = document.getElementById('report'), d = fr.contentDocument;
+  if (d && d.documentElement) fr.style.height = d.documentElement.scrollHeight + 'px';
+}}
 async function poll() {{
   const r = await fetch('/api/jobs/' + id); if (!r.ok) return;
   const j = await r.json();
@@ -1447,23 +1465,36 @@ async function poll() {{
     }}
   }} else if (j.status === 'done') {{
     document.getElementById('status').style.display = 'none';
+    document.getElementById('head').style.display = 'none';      // the report has its own title
     const base = '/jobs/' + id + '/files/';
-    document.getElementById('links').innerHTML = '<div class=card><b>Downloads</b><br>' + j.files
-      .filter(f => labels[f]).map(f => '<a class="btn' + (f.startsWith('summary') ? '' : ' secondary') +
-        '" href="' + base + f + (f === 'report.html' ? '' : '?download=1') + '"' +
-        (f === 'report.html' ? ' target=_blank' : '') + '>' + labels[f] + '</a>').join('') +
-      '<p class=muted>Finished in ' + j.elapsed + ' s.</p></div>';
-    const fr = document.getElementById('report'); fr.src = base + 'report.html'; fr.style.display = '';
-    document.getElementById('del').style.display = '';
+    const bar = document.getElementById('bar');
+    bar.innerHTML = '<a class=crumb href="/">← All summaries</a>' + groups.map(([name, items]) => {{
+        const links = items.filter(([f]) => j.files.includes(f))
+          .map(([f, label]) => '<a href="' + base + f + '?download=1">' + label + '</a>').join('');
+        return links ? '<span class=grp>' + name + links + '</span>' : '';
+      }}).join('') +
+      (j.files.includes('report.html') ? '<a href="' + base + 'report.html" target=_blank>Open in new tab</a>' : '') +
+      '<span class=end>' + (j.elapsed ? 'Took ' + esc(j.elapsed) + ' s' : '') +
+      '<button class=linkbtn type=button id=del2>Delete</button></span>';
+    bar.style.display = '';
+    document.getElementById('del2').onclick = del;
+    const fr = document.getElementById('report');
+    fr.onload = () => {{
+      fit();
+      fr.contentDocument.addEventListener('toggle', fit, true);    // the transcript disclosure
+    }};
+    window.addEventListener('resize', fit);
+    fr.src = base + 'report.html'; fr.style.display = '';
     return;
   }}
   if (j.status === 'uploading') document.getElementById('stage').textContent = 'Waiting for the upload…';
   if (j.status !== 'failed') setTimeout(poll, 2000);
 }}
-document.getElementById('del').onclick = async () => {{
+const del = async () => {{
   if (!confirm('Delete this summary and its files?')) return;
   const r = await fetch('/api/jobs/' + id, {{method: 'DELETE'}}); if (r.ok) location.href = '/';
 }};
+document.getElementById('del').onclick = del;
 poll();
 </script>""", current=jid, status=job["status"])
 
@@ -1519,7 +1550,43 @@ app = Starlette(
 )
 
 
+def rerender(job_id: str) -> str:
+    """Rebuild a finished summary's Markdown, HTML report and PDF from its saved files (summary.json,
+    transcript or source text, screenshots), without downloading or asking the model again."""
+    job = store.jobs.get(job_id)
+    if not job or job["status"] != "done":
+        return "skipped (not a finished summary)"
+    d = store.dir(job_id)
+    summary = json.loads((d / "summary.json").read_text())
+    source_meta = dict(summary.get("_source") or {})
+    if (d / "transcript.json").is_file():
+        full_text = summarize.timestamped(json.loads((d / "transcript.json").read_text()))
+        heading, label = "Transcript", "Full timestamped transcript"
+        extra = [f for f in ("transcript.json", "transcript.srt", "transcript.txt") if (d / f).is_file()]
+    elif (d / "source.txt").is_file():
+        full_text, heading, label, extra = (d / "source.txt").read_text(), "Source text", "Full text", ["source.txt"]
+    else:
+        return "skipped (no transcript or source text)"
+    images = {}
+    for f in sorted((d / "images").glob("*.jpg")) if (d / "images").is_dir() else []:
+        key = "cover" if f.name.startswith("00-cover") else int(f.name.split("-")[0]) - 1
+        images[key] = f"images/{f.name}"
+    write_reports(job, summary, source_meta, images, full_text, heading, label, extra)
+    store.update(job, stage="Done", progress=1.0)
+    return "re-rendered: " + ", ".join(job["files"])
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--rerender":
+        # Maintenance: python service.py --rerender all|JOB_ID...  (then restart the service)
+        store.load()
+        ids = [j["id"] for j in store.recent(100_000)] if sys.argv[2:] == ["all"] else sys.argv[2:]
+        for job_id in ids:
+            try:
+                print(job_id, rerender(job_id))
+            except Exception as e:
+                print(job_id, "failed:", e)
+        return
     if HOST not in ("127.0.0.1", "localhost", "::1") and not TOKEN:
         print("Warning: listening on the network without SUMMARIZER_TOKEN; anyone who can reach "
               f"{HOST}:{PORT} can use it.", file=sys.stderr)

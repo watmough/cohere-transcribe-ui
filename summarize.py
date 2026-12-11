@@ -45,6 +45,7 @@ each point one or two sentences.
 for the moments most worth a screenshot: something being shown or demonstrated, or a turning \
 point in the discussion. Prefer moments when something is on screen being described.
 - "quotes": 3-6 objects {{"time": "mm:ss", "text": "..."}}, short verbatim quotes.
+- "headline_quote": the single most striking or memorable of those quotes, copied exactly.
 
 Use timestamps from the transcript. Correct obvious speech-recognition errors in your own \
 wording (not inside quotes). Stick to what the transcript says.
@@ -250,6 +251,38 @@ def drop_repeats(jpegs: dict) -> dict:
         return jpegs
 
 
+def _interest(jpeg: bytes) -> float:
+    """Rough visual punch: colourfulness (Hasler & Suesstrunk) plus contrast."""
+    import io
+    import numpy as np
+    from PIL import Image
+    a = np.asarray(Image.open(io.BytesIO(jpeg)).convert("RGB").resize((160, 90)), dtype=float)
+    rg, yb = a[..., 0] - a[..., 1], (a[..., 0] + a[..., 1]) / 2 - a[..., 2]
+    colour = np.hypot(rg.std(), yb.std()) + 0.3 * np.hypot(rg.mean(), yb.mean())
+    return float(colour + 0.5 * a.mean(axis=2).std())
+
+
+def cover_jpeg(video, summary: dict, duration: float, width: int, grabbed: dict):
+    """The cover picture: the frame at the headline quote (the model's pick of the most striking
+    quote), else at the first quote with a time, else the most colourful key-moment screenshot."""
+    quotes = [q for q in normalize(dict(summary)).get("quotes", []) if q.get("time")]
+    head = str(summary.get("headline_quote") or "").strip().strip('"“”').lower()
+    q = next((q for q in quotes if head and (head in q["text"].lower() or q["text"].lower() in head)),
+             quotes[0] if quotes else None)
+    if q:
+        try:
+            jpeg = grab(video, best_frame_time(video, parse_time(q["time"]), duration), width)
+            if jpeg:
+                print(f"  cover: frame at quote {q['time']}", file=sys.stderr)
+                return jpeg
+        except (subprocess.CalledProcessError, ValueError):
+            pass
+    try:
+        return max(grabbed.values(), key=_interest) if grabbed else None
+    except ImportError:
+        return next(iter(grabbed.values()), None)
+
+
 def screenshots(video: pathlib.Path, summary: dict, duration: float, width: int = 1024,
                 image_dir=None, out_dir: pathlib.Path = pathlib.Path(".")) -> dict:
     """Grab the sharpest frame near each key moment. Returns {moment index: image URL}:
@@ -267,8 +300,20 @@ def screenshots(video: pathlib.Path, summary: dict, duration: float, width: int 
             print(f"  screenshot {i + 1}: {m['time']} -> {fmt_time(t)}", file=sys.stderr)
         except (subprocess.CalledProcessError, ValueError, KeyError) as e:
             print(f"  skipped screenshot for {m.get('time')}: {e}", file=sys.stderr)
+    cover = cover_jpeg(video, summary, duration, width, grabbed)
+    if cover:
+        grabbed = {"cover": cover, **grabbed}     # first, so repeats of it are dropped from the moments
     images = {}
     for i, jpeg in drop_repeats(grabbed).items():
+        if i == "cover":
+            name = "00-cover.jpg"
+            if image_dir:
+                (out_dir / image_dir).mkdir(parents=True, exist_ok=True)
+                (out_dir / image_dir / name).write_bytes(jpeg)
+                images[i] = f"{pathlib.PurePosixPath(image_dir) / name}".replace(" ", "%20")
+            else:
+                images[i] = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+            continue
         if image_dir:
             name = f"{i + 1:02}-{fmt_time(parse_time(moments[i]['time'])).replace(':', '-')}.jpg"
             (out_dir / image_dir).mkdir(parents=True, exist_ok=True)
@@ -330,8 +375,13 @@ def render(s: dict, transcript: dict, images: dict, include_transcript: bool, li
         meta.append(f"**Participants:** {', '.join(s['participants'])}")
     meta.append((f"**Transcribed by:** {transcript['model']} · " if transcript.get("model") else "")
                 + f"**Summarized by:** {s.get('_model')}")
-    md += ["  \n".join(meta), "", "## Summary", "", s.get("summary", ""), ""]
+    summary = s.get("summary", "")
+    if images.get("cover"):       # floated beside the first paragraph, like a drop cap
+        summary = f"![Cover]({images['cover']}) {summary}"
+    md += ["  \n".join(meta), "", "## Summary", "", summary, ""]
 
+    if s.get("quotes"):
+        md += ["## Quotes", ""] + [f"> {_at(q)}“{q['text']}”" + "\n" for q in s["quotes"]]
     if s.get("key_points"):
         md += ["## Key points", ""] + [f"- {_at(p)}{p['point']}" for p in s["key_points"]] + [""]
     if s.get("decisions"):
@@ -348,8 +398,6 @@ def render(s: dict, transcript: dict, images: dict, include_transcript: bool, li
             md += [f"### [{m['time']}] {m['title']}", "", m.get("description", ""), ""]
             if i in images:
                 md += [f"![{m['title']}]({images[i]})", ""]
-    if s.get("quotes"):
-        md += ["## Quotes", ""] + [f"> {_at(q)}“{q['text']}”" + "\n" for q in s["quotes"]]
     if include_transcript:
         md += [f"## {heading}", "", f"<details><summary>{label}</summary>", "",
                lines.replace("\n", "  \n"), "", "</details>", ""]
