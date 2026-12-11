@@ -122,6 +122,13 @@ sh deploy/install-service.sh        # systemd user service; creates ~/.config/me
 
 The script prints a sign-in link, `http://<host>:8537/?token=…`. Open it once in each browser you'll use (a cookie keeps you signed in), then open `/bookmarklet` and drag **📝 Summarize** to the bookmarks bar.
 
+**Upload pre-check** (on by default; `SUMMARIZER_UPLOAD_PRECHECK=0` turns it off). Uploads are screened for sexual content in two stages, and `/api/upload` only accepts a file with a ticket from the first:
+
+1. **In the browser**, before uploading, the page hashes the file (SHA-256, streamed with the vendored [hash-wasm](static/hash-wasm/README), since `crypto.subtle` needs HTTPS and reads whole files into memory). It then opens the file in a hidden `<video>` and grabs small frames at **random times the server picks**. The server classifies those frames and, if they pass, issues a **signed, single-use ticket** bound to the file's hash and size and the browser session, valid for 15 minutes. Most rejections happen here, before the file is uploaded.
+2. **On the server**, after the upload, the bytes must hash to the ticket's value. The file is then decoded with PyAV (whose bundled FFmpeg handles iPhone HEVC), and the frames at the sampled times must match the browser's by perceptual hash; Chrome and PyAV frames differ by 0-4 bits of 64, while a decoy from elsewhere in the same talk differs by 8-26. More frames at times the browser never saw are classified too. A file that fails is deleted. One the server can't decode is rejected; one the browser can't decode is uploaded without sample frames and gets the full server check.
+
+The classifier is [Falconsai/nsfw_image_detection](https://huggingface.co/Falconsai/nsfw_image_detection) (Apache-2.0) by default, run on the GPU. It's a filter, not proof: expect some false positives (swimwear, medical, art) and misses, and tune it on your own material. Each decision is logged as an `"audit"` JSON line in the service log (`journalctl --user -u media-summarizer | grep audit`). Audio-only files have no frames and are not screened. This is a rehearsal and a first line of defence, not a complete moderation system: a public service also needs hash matching for known abuse material, reporting, and human review.
+
 **Configuration** is only through environment variables, kept in `~/.config/media-summarizer/env` (mode 600, outside the repo). [`deploy/media-summarizer.env.example`](deploy/media-summarizer.env.example) documents them all:
 
 | Variable | Default | Purpose |
@@ -133,10 +140,13 @@ The script prints a sign-in link, `http://<host>:8537/?token=…`. Open it once 
 | `SUMMARIZER_ASR_MODEL` | `full` | `nano` or `full` speech model |
 | `SUMMARIZER_MAX_MINUTES` | `180` | Longest media accepted |
 | `SUMMARIZER_MAX_UPLOAD_MB` | `4096` | Largest file upload |
+| `SUMMARIZER_UPLOAD_PRECHECK` | `1` | Screen uploads (see above); `0` to turn off |
+| `SUMMARIZER_NSFW_MODEL`, `SUMMARIZER_NSFW_LABELS`, `SUMMARIZER_NSFW_THRESHOLD`, `SUMMARIZER_NSFW_MIN_FRAMES` | Falconsai model, `nsfw,porn,hentai`, `0.8`, `2` | Classifier, which of its labels count as unsafe, the score that flags a frame, and how many flagged frames reject a file |
+| `SUMMARIZER_SIGNING_KEY` | random per start | Key for upload tickets (tickets last 15 minutes, so a per-start key is fine) |
 | `SUMMARIZER_DATA`, `SUMMARIZER_KEEP_DAYS` | `~/.local/share/media-summarizer`, `30` | Job storage and retention |
 | `SUMMARIZER_YTDLP_JS_RUNTIME`, `SUMMARIZER_YTDLP_COOKIES` | first of deno/node/bun; none | yt-dlp JavaScript runtime (needed for YouTube) and optional cookies file |
 
-**API**: `POST /api/jobs` with JSON `{"url": …}` or `{"selection": …, "url": …}` (optional `context`, `glossary`), then `GET /api/jobs/{id}` until `status` is `done`; files are at `/jobs/{id}/files/{name}`. Uploads: `POST /api/upload` with the file as the raw body and an `X-Summarizer-Upload` header holding URL-encoded JSON (`name`, optional `url`, `title`, `context`, `glossary`); `POST /api/jobs/{id}/upload` adds a file to a failed job. A failed job's `error_kind` (`blocked`, `signin`, `geo`, `unsupported`, `download`, `decode`) says why; `POST /api/jobs/{id}/retry` (header `X-Requested-With: summarizer`) runs it again.
+**API**: `POST /api/jobs` with JSON `{"url": …}` or `{"selection": …, "url": …}` (optional `context`, `glossary`), then `GET /api/jobs/{id}` until `status` is `done`; files are at `/jobs/{id}/files/{name}`. Uploads: `POST /api/upload` with the file as the raw body and an `X-Summarizer-Upload` header holding URL-encoded JSON (`name`, optional `url`, `title`, `context`, `glossary`); with the pre-check on, first `POST /api/precheck` (`sha256`, `size`, `duration`, `video`), then `POST /api/precheck/{challenge}/frames` with base64 JPEGs at the returned `times`, and send the returned ticket as `X-Upload-Ticket`; `POST /api/jobs/{id}/upload` adds a file to a failed job. A failed job's `error_kind` (`blocked`, `signin`, `geo`, `unsupported`, `download`, `decode`) says why; `POST /api/jobs/{id}/retry` (header `X-Requested-With: summarizer`) runs it again.
 
 **Notes and limits**
 - The bookmarklet opens a new tab and passes the page URL, title, playback position and selection in the URL *fragment*, which browsers never send to the server, so nothing ends up in logs or proxies. The new tab then submits it with a same-origin `POST`. That avoids the mixed-content and CORS blocks a bookmarklet on an HTTPS page would hit when calling an HTTP LAN service directly.

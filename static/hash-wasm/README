@@ -1,0 +1,3 @@
+hash-wasm 4.13.0 (MIT), https://github.com/Daninet/hash-wasm
+Unminified UMD build from the npm package; exposes window.hashwasm.
+Used by the upload pre-check to hash files in the browser (crypto.subtle needs HTTPS).

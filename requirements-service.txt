@@ -8,3 +8,4 @@ trafilatura
 markdown-it-py
 weasyprint
 accelerate
+av
