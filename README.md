@@ -46,6 +46,87 @@ Options:
 
 Language can be set or auto-detected; pick it explicitly for clips under about 4 seconds. *Verbatim* keeps fillers like "uh"; *Clean* removes them.
 
+## Command line: files and URLs
+
+`transcribe.py` transcribes a local file, or any URL [yt-dlp](https://github.com/yt-dlp/yt-dlp) understands (YouTube etc.), without the web UI:
+
+```bash
+brew install yt-dlp   # or: uv pip install yt-dlp
+.venv/bin/python transcribe.py https://youtu.be/VIDEO_ID --model full --language en -o transcripts/
+.venv/bin/python transcribe.py talk.mp4
+```
+
+It writes `NAME.txt` (one paragraph per window), `NAME.srt` (captions grouped by sentence and pause) and `NAME.json` (video metadata, per-window text and word timestamps). Long recordings are split into ~120 s windows (`--window`) at the quietest point near each boundary, so memory stays flat and progress is reported. Mode defaults to `clean` here. On an M4 Mac the Full model runs a 33-minute talk in about 90 s (~23x realtime).
+
+## Summarize with a local LLM (Qwen via Ollama)
+
+`summarize.py` turns a `transcribe.py` JSON into a Markdown report: a summary, timestamped key points, decisions, action items, open questions, quotes, the full transcript (collapsed), and, with `--video`, **screenshots of key moments embedded as base64 JPEGs**, so the `.md` is a single self-contained file. It uses only the standard library (plus numpy, if present, to pick the sharpest frame within a few seconds of each moment, which matters for handheld recordings).
+
+**One-time model setup**, on whichever machine has the GPU:
+
+```bash
+curl -fsSL https://ollama.com/install.sh | sh     # or the macOS app
+ollama pull qwen3.8:27b                            # ~17 GB, Q4_K_M; needs ~20 GB of GPU/unified memory
+# Make sure the context window is large enough for a long transcript (an hour of speech is ~15K tokens).
+# Recent Ollama sizes it from available VRAM; `ollama ps` shows the CONTEXT. To force it:
+sudo systemctl edit ollama   # add: [Service]  Environment="OLLAMA_CONTEXT_LENGTH=65536"
+```
+
+**Transcribe and summarize a video:**
+
+```bash
+.venv/bin/python transcribe.py meeting.mov --model full -o transcripts/
+.venv/bin/python summarize.py transcripts/meeting.json --video meeting.mov --ssh gpu-box \
+    --context "Weekly product meeting about X" \
+    --glossary "Petrel (heard as 'Patrol'), SEG-Y, Alice, Bob"
+# -> meeting.md (next to the video) and meeting.summary.json
+```
+
+- `--ssh HOST` opens an SSH tunnel to Ollama on `HOST` (which only listens on localhost by default) for the length of the run. Leave it off if the model runs locally.
+- `--api-base`, `--model` (or `SUMMARY_API_BASE`, `SUMMARY_MODEL`) point it at any OpenAI-compatible server: Ollama, llama.cpp `llama-server`, vLLM, LM Studio. `--api-key-env` names an env var holding a key, if one is needed.
+- `--glossary` is the most useful option. Speech recognition mangles product names, people and jargon, and listing them (optionally with how they were mis-heard) lets the model correct them in its own wording. Quotes stay verbatim.
+- `--image-dir DIR` writes the screenshots as JPEG files in `DIR` (relative to the report) and links them instead of embedding base64. Use it for reports that will be viewed on GitHub, which strips `data:` images when it renders Markdown. Embedded base64 (the default) suits a single file to keep or share locally, and renders in VS Code, Obsidian, Typora and browsers.
+- `--context` says what the recording is; `--moments N` sets the number of screenshots; `--width` sets their size; `--no-transcript` leaves out the transcript.
+- `--from-json` re-renders the report from the saved `NAME.summary.json` without calling the model, e.g. after changing `--width` or `--no-transcript`.
+
+On an AMD Ryzen AI Max (Strix Halo) box, Qwen 3.8 27B takes about 2-3 minutes to summarize a 20-minute meeting (~6K prompt tokens, ~4K output tokens including reasoning).
+
+## Worked example: transcribe a talk, summarize it with a local LLM
+
+As an end-to-end test, the two scripts were run on Erik Meijer's talk [*The AI Chop Shop: Everything You Ship Will Be Stolen*](https://youtu.be/JCUUAS0cEDc) (AI Native Dev, 33 min). Transcription and summary both ran locally. The result is **[examples/erik-meijer-ai-chop-shop.md](examples/erik-meijer-ai-chop-shop.md)**: a summary, timestamped key points, follow-ups, open questions and quotes, plus 8 slide screenshots (stored as JPEGs in `examples/erik-meijer-ai-chop-shop/`, because GitHub won't display base64-embedded images).
+
+```bash
+.venv/bin/python transcribe.py https://youtu.be/JCUUAS0cEDc --model full --language en -o transcripts/
+yt-dlp -f "bv*[height<=720][ext=mp4]+ba[ext=m4a]" -o talk.mp4 https://youtu.be/JCUUAS0cEDc   # only for screenshots
+.venv/bin/python summarize.py transcripts/JCUUAS0cEDc.json --video talk.mp4 --ssh gpu-box \
+    -o examples/erik-meijer-ai-chop-shop.md --image-dir erik-meijer-ai-chop-shop --width 800 --no-transcript \
+    --context "Conference talk by Erik Meijer at AI Native Dev. The video shows the speaker and his slides." \
+    --glossary "Erik Meijer, Futamura projections, partial evaluation, GraalVM, Truffle, Anthropic, Claude Cowork, Postgres, MNIST"
+```
+
+**Pipeline**
+
+1. **Transcribe** (Apple M4, MPS): `transcribe.py` downloaded the audio with yt-dlp, split it into 17 windows of about 2 minutes, and transcribed it in **87 s (~23x realtime)**. The result was 4,790 words, with punctuation and word-level SRT timings.
+2. **Summarize** (Linux, AMD Ryzen AI Max / ROCm): `summarize.py` sent the timestamped transcript through an SSH tunnel to **Qwen 3.8 27B** (Q4_K_M) served by Ollama. It asked for structured JSON, and for each key moment it took the sharpest frame within a few seconds of the chosen time. The run took **148 s** (9.7K prompt tokens, 3.3K output tokens). The screenshots land on the slides being discussed, e.g. the "Postgres 19 is late" headline and the second Futamura projection, `compiler = mix(mix, interpreter)`.
+3. **Check**: the quotes and specific claims were checked against the transcript, and all of them appear there. The model also left out an ad that was spliced into the video.
+
+An earlier version of this example used the [Microsoft FreeHand](https://github.com/microsoft/FreeHand) agent harness (`freehand -p "<task>"`) with the same model. It also worked well (about 6 min, with a longer free-form write-up), but `summarize.py` calls the model directly so that it gets structured output it can pair with screenshots.
+
+**Key points from the talk** (as summarized, with timestamps)
+
+- **[00:55] Hyper-personalized software.** Meijer's 2023 startup pitch was personalized software built with *partial evaluation* and *Futamura projections*, backed by verifiably safe compute. Investors laughed, so he started giving the ideas away instead.
+- **[05:02] The second industrial revolution.** Pre-industrial goods were custom but expensive, and industrial goods are cheap but generic. AI and robotics make things custom *and* cheap.
+- **[07:47] Rewrite everything.** "AI writes better code than 99.99% of the people that I've ever worked with." Keep the features and drop the bugs.
+- **[09:00] Throw away what you don't use.** A company that uses a few Postgres tables doesn't need a general SQL engine. Generate a bespoke app and drop the other ~90% of the code: "The safest code is the code that you never run."
+- **[10:09] "Open source is useless."** It existed because code was expensive to write. Now code can be regenerated, so "good artists copy, great artists steal" is literal.
+- **[11:33] "Tokens scale, but humans don't."** Humans have no Moore's Law, and processes like Agile don't change that.
+- **[11:50] Most production code is mathematically trivial.** Complexity limits make the set of practical functions small, so "given enough compute, all software is solved."
+- **[15:44] Intellectual property is cracking.** Patents need human inventors and copyright needs human authors, so AI-written code can't be protected and is effectively free. "If your business requires lawyers to win, you've already lost."
+- **[19:18] Partial evaluation and Futamura projections.** Specializing an interpreter to a program gives a compiled program. Specializing the partial evaluator to an interpreter gives a compiler. Specializing the partial evaluator to itself gives a compiler generator. This is already in production in GraalVM/Truffle.
+- **[28:09] An LLM is both an interpreter and a partial evaluator.** The system prompt is the static program and the question is the dynamic input. Models can specialize other models, which he backs with MIT's "Sparks of Weight Space Programming". He calls the third projection "a mathematically sound way to get recursive self-improvement".
+- **[31:56] Prediction.** By January 2027 a startup will announce recursive self-improvement built on partial evaluation and Futamura projections.
+- **[32:21] Conclusion.** "Software is free." You can no longer make money *from* software, but you can make money *with* it, which he sees as a bigger opportunity than ever.
+
 ## Using it from other devices
 
 Browsers only allow microphone access over HTTPS (or on localhost). With [Tailscale](https://tailscale.com/), you can serve it over HTTPS to your tailnet:

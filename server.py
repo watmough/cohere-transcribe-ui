@@ -78,7 +78,7 @@ def load_model(key):
 def decode_audio(data: bytes) -> np.ndarray:
     """Decode any audio/video format ffmpeg understands to 16 kHz mono float32."""
     proc = subprocess.run(
-        ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", "pipe:0",
+        ["ffmpeg", "-nostdin", "-loglevel", "error", "-i", "pipe:0", "-map", "0:a:0",
          "-f", "f32le", "-ac", "1", "-ar", str(SAMPLE_RATE), "pipe:1"],
         input=data, capture_output=True,
     )
