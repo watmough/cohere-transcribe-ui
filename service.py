@@ -198,6 +198,11 @@ class Store:
                 job["log"] = job["log"] + [f"{time.strftime('%H:%M:%S')} {kw['stage']}"]
             self.save(job)
 
+    def set(self, job_id: str, **kw):
+        with self.lock:
+            if job_id in self.jobs:
+                self.update(self.jobs[job_id], **kw)
+
     def get(self, job_id: str):
         """A snapshot copy, safe to serialise while the worker updates the job."""
         with self.lock:
@@ -626,6 +631,17 @@ body.app { max-width: none; padding: 0; display: flex; min-height: 100vh; }
 .side nav .t { flex: 1; overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .side nav .d { color: var(--muted); font-size: .78rem; white-space: nowrap; }
 .side .empty { padding: 6px 8px; }
+.side nav a { position: relative; }
+.side nav .hide { display: none; position: absolute; right: 6px; bottom: 5px; padding: 2px 4px; border: 1px solid var(--line);
+                  border-radius: 6px; background: var(--bg); color: var(--muted); cursor: pointer; line-height: 0; }
+.side nav .hide svg { width: 14px; height: 14px; }
+.side nav a:hover .hide, .side nav .hide:focus { display: block; } .side nav .hide:hover { color: var(--accent); border-color: var(--accent); }
+@media (hover: none) { .side nav .hide { display: block; } }
+.side details.hiddenjobs { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 6px; }
+.side details.hiddenjobs summary { cursor: pointer; padding: 4px 8px; font-size: .85rem; }
+.side details.hiddenjobs a { opacity: .7; }
+#notice { position: fixed; right: 18px; bottom: 18px; max-width: 380px; padding: 10px 14px; border-radius: 10px;
+          background: var(--fg); color: var(--bg); font-size: .9rem; box-shadow: 0 6px 20px rgba(0,0,0,.2); z-index: 20; }
 main { flex: 1; min-width: 0; padding: 0 28px 64px; }
 main > .page { max-width: 900px; }
 body.noside .side { display: none; }
@@ -652,8 +668,9 @@ details.menu .list button { display: block; width: 100%; text-align: left; paddi
                             border-radius: 6px; background: none; color: var(--fg); font: inherit; cursor: pointer; }
 details.menu .list button:hover { background: var(--card); color: var(--bad); }
 details.menu.user .list { min-width: 200px; }
-.top .em { max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
-@media (max-width: 700px) { .top .em { display: none; } }
+.top .avatar { width: 28px; height: 28px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+               background: var(--accent); color: #fff; font-weight: 700; font-size: .85rem; cursor: pointer; margin-left: 4px; }
+.top .avatar:hover { filter: brightness(1.1); }
 .signin { max-width: 460px; margin: 10vh auto 0; }
 article.report { max-width: 900px; margin: 0 auto; }
 @media (max-width: 760px) { body.app { display: block; } .side { width: auto; height: auto; max-height: 38vh;
@@ -752,11 +769,22 @@ def page(title: str, body: str, status: int = 200) -> HTMLResponse:
 
 
 def sidebar(current: str = None) -> str:
-    items = "".join(
-        f"<a href='/jobs/{j['id']}' data-id='{j['id']}'{' class=cur' if j['id'] == current else ''}>"
-        f"<span class=s>{STATUS_ICON.get(j['status'], '')}</span><span class=t>{html.escape(str(j['title'])[:160])}</span>"
-        f"<span class=d>{time.strftime('%d %b', time.localtime(j['created']))}</span></a>"
-        for j in store.recent(200, CURRENT_USER.get())) or "<p class='muted empty'>No summaries yet.</p>"
+    def item(j):
+        hidden = bool(j.get("hidden"))
+        return (f"<a href='/jobs/{j['id']}' data-id='{j['id']}'{' class=cur' if j['id'] == current else ''}>"
+                f"<span class=s>{STATUS_ICON.get(j['status'], '')}</span><span class=t>{html.escape(str(j['title'])[:160])}</span>"
+                f"<span class=d>{time.strftime('%d %b', time.localtime(j['created']))}</span>"
+                f"<button type=button class=hide data-hide='{'0' if hidden else '1'}' "
+                f"title='{'Restore to the list' if hidden else 'Move to the bottom (hide)'}' "
+                f"aria-label='{'Restore' if hidden else 'Hide'}'>{ICONS['restore' if hidden else 'hide']}</button></a>")
+    jobs = store.recent(200, CURRENT_USER.get())
+    shown = [j for j in jobs if not j.get("hidden")]
+    hidden = [j for j in jobs if j.get("hidden")]
+    items = "".join(map(item, shown)) or ("<p class='muted empty'>No summaries yet.</p>" if not hidden else "")
+    if hidden:
+        is_open = " open" if any(j["id"] == current for j in hidden) else ""
+        items += (f"<details class=hiddenjobs{is_open}><summary class=muted>Hidden ({len(hidden)})</summary>"
+                  + "".join(map(item, hidden)) + "</details>")
     return (f"<aside class=side><a class=brand href='/'>📝 Media Summarizer</a>"
             f"<a class='btn new' href='/'>+ New summary</a><nav id=jobs>{items}</nav></aside>")
 
@@ -778,6 +806,15 @@ SIDEBAR_JS = """
     if (jobs.some(j => ['queued', 'running', 'uploading'].includes(j.status))) setTimeout(tick, 4000);
   };
   if (document.querySelector('#jobs [data-id]')) tick();
+  // Hide / restore: from a sidebar item's button or the toolbar's (anything with data-hide).
+  document.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-hide]'); if (!b) return;
+    e.preventDefault(); e.stopPropagation();
+    const id = b.dataset.job || b.closest('[data-id]').dataset.id;
+    const r = await fetch('/api/jobs/' + id + '/hide', {method: 'POST', headers: {'content-type': 'application/json'},
+                                                       body: JSON.stringify({hidden: b.dataset.hide === '1'})});
+    if (r.ok) location.reload();
+  });
   document.getElementById('sidetoggle').onclick = () =>
     localStorage.setItem('ms_side', document.body.classList.toggle('noside') ? '0' : '1');
 })();
@@ -792,6 +829,10 @@ ICONS = {
     "text": _SVG.format("<path d='M6 3h9l4 4v14H6z'/><path d='M9 12h7M9 16h7'/>"),
     "open": _SVG.format("<path d='M14 4h6v6'/><path d='M20 4 11 13'/><path d='M18 14v6H4V6h6'/>"),
     "user": _SVG.format("<circle cx='12' cy='8' r='4'/><path d='M4 21c0-4 4-6 8-6s8 2 8 6'/>"),
+    "hide": _SVG.format("<path d='M3 3l18 18'/><path d='M10.6 6.1A9.8 9.8 0 0 1 12 6c5 0 8.5 4 9.5 6a13 13 0 0 1-2.6 3.4'/>"
+                        "<path d='M6.6 6.6C4.6 7.9 3.2 9.8 2.5 12c1 2 4.5 6 9.5 6 1.9 0 3.6-.6 5-1.5'/><path d='M9.9 9.9a3 3 0 0 0 4.2 4.2'/>"),
+    "restore": _SVG.format("<path d='M2.5 12C3.5 10 7 6 12 6s8.5 4 9.5 6c-1 2-4.5 6-9.5 6s-8.5-4-9.5-6z'/><circle cx='12' cy='12' r='3'/>"),
+    "share": _SVG.format("<path d='M4 6h16v12H4z'/><path d='m4 7 8 6 8-6'/>"),
     "trash": _SVG.format("<path d='M4 7h16'/><path d='M10 11v6M14 11v6'/><path d='M6 7l1 13h10l1-13'/>"
                          "<path d='M9 7V4h6v3'/>"),
 }
@@ -802,8 +843,9 @@ def user_menu() -> str:
     if not email:
         return ""
     e = html.escape(email)
-    return (f"<details class='menu user'><summary class=iconbtn title='Signed in as {e}'>{ICONS['user']}"
-            f"<span class=em>{e}</span> ▾</summary><div class=list><p class=who>Signed in as<br><b>{e}</b></p>"
+    initial = html.escape(email[:1].upper())
+    return (f"<details class='menu user'><summary class=avatar title='Signed in as {e}' aria-label='Account: {e}'>"
+            f"{initial}</summary><div class=list><p class=who>Signed in as<br><b>{e}</b></p>"
             "<form method=post action=/signout><button type=submit>Sign out</button></form></div></details>")
 
 
@@ -1546,6 +1588,19 @@ async def api_job_upload(request: Request):
     return JSONResponse({"id": job["id"]}, status_code=202)
 
 
+async def api_hide(request: Request):
+    """Hide a summary (it moves to a collapsed Hidden section at the bottom of the list) or restore it."""
+    job = own_job(request)
+    if not job:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    try:
+        hidden = bool((await request.json()).get("hidden", True))
+    except (ValueError, AttributeError):
+        return JSONResponse({"error": "JSON body required"}, status_code=400)
+    store.set(job["id"], hidden=hidden)
+    return JSONResponse({"id": job["id"], "hidden": hidden})
+
+
 async def api_retry(request: Request):
     job = own_job(request)
     if not job:
@@ -1570,7 +1625,8 @@ def public(job: dict) -> dict:
 
 
 async def api_list(request: Request):
-    return JSONResponse([{k: j[k] for k in ("id", "title", "status", "created")} for j in store.recent(100, CURRENT_USER.get())])
+    return JSONResponse([{k: j[k] for k in ("id", "title", "status", "created")} | {"hidden": bool(j.get("hidden"))}
+                         for j in store.recent(100, CURRENT_USER.get())])
 
 
 async def api_job(request: Request):
@@ -1597,6 +1653,78 @@ def report_body(job: dict) -> str:
     return body.replace('src="images/', f'src="/jobs/{job["id"]}/files/images/')
 
 
+MAILTO_BODY_LIMIT = 6000      # characters; long mailto: links get cut off by some mail apps
+
+
+def email_text(job: dict, with_pdf: bool = False) -> tuple[str, str]:
+    """(subject, plain-text body) for emailing a summary."""
+    title = str(job["title"])
+    try:
+        s = json.loads((store.dir(job["id"]) / "summary.json").read_text())
+    except (OSError, json.JSONDecodeError):
+        s = {}
+    src = job["input"].get("url") or job["input"].get("src")
+    lines = [title]
+    if src and src.startswith(("http://", "https://")):
+        lines.append(f"Source: {src}")
+    lines += ["", s.get("summary") or ""]
+    if with_pdf:
+        lines += ["", "The full summary, with key points, quotes and screenshots, is in the attached PDF."]
+    else:
+        quotes = [q for q in s.get("quotes") or [] if isinstance(q, dict) and q.get("text")]
+        points = [k for k in s.get("key_points") or [] if isinstance(k, dict) and k.get("point")]
+        if quotes:
+            lines += ["", "Quotes"] + [f"• {'[' + q['time'] + '] ' if q.get('time') else ''}\u201c{q['text']}\u201d"
+                                       for q in quotes]
+        if points:
+            lines += ["", "Key points"] + [f"• {'[' + k['time'] + '] ' if k.get('time') else ''}{k['point']}"
+                                           for k in points]
+    lines += ["", f"Summarized with Media Summarizer{' (' + s['_model'] + ')' if s.get('_model') else ''}."]
+    body = "\n".join(lines).strip()
+    if len(body) > MAILTO_BODY_LIMIT:
+        body = body[:MAILTO_BODY_LIMIT].rsplit("\n", 1)[0] + "\n\n[…shortened to fit in an email link; download the PDF for the full summary]"
+    return title, body
+
+
+def mailto(subject: str, body: str) -> str:
+    q = lambda s: urllib.parse.quote(s, safe="")
+    return f"mailto:?subject={q(subject)}&body={q(body.replace(chr(10), chr(13) + chr(10)))}"
+
+
+def hide_button(job: dict) -> str:
+    hidden = bool(job.get("hidden"))
+    return (f"<button class=iconbtn type=button data-job='{job['id']}' data-hide='{'0' if hidden else '1'}' "
+            f"title='{'Hidden: restore it to the list' if hidden else 'Move to the bottom of the list (hide, keeps it)'}' "
+            f"aria-label='{'Restore' if hidden else 'Hide'}'>{ICONS['restore' if hidden else 'hide']}</button>")
+
+
+def share_menu(job: dict) -> str:
+    plain = mailto(*email_text(job))
+    out = (f"<details class=menu><summary class=iconbtn title='Send this summary by email'>{ICONS['share']}Share ▾"
+           f"</summary><div class=list><a href='{html.escape(plain)}'>Email summary (as text)</a>")
+    if "summary.pdf" in job["files"]:
+        withpdf = mailto(*email_text(job, with_pdf=True))
+        out += (f"<a href='{html.escape(withpdf)}' id=mailpdf "
+                f"data-pdf='/jobs/{job['id']}/files/summary.pdf?download=1'>Email with PDF…</a>")
+    return out + "</div></details>"
+
+
+SHARE_JS = """
+(() => {
+  const a = document.getElementById('mailpdf'); if (!a) return;
+  a.onclick = (e) => {
+    e.preventDefault();
+    const dl = document.createElement('a'); dl.href = a.dataset.pdf; dl.download = ''; document.body.append(dl); dl.click(); dl.remove();
+    const note = document.getElementById('notice') || Object.assign(document.createElement('div'), {id: 'notice'});
+    note.textContent = 'The PDF is downloading. Your email app is opening a draft: drag the PDF from your Downloads into it. (Email links can\u2019t attach files themselves.)';
+    document.body.append(note); setTimeout(() => note.remove(), 15000);
+    a.closest('details').open = false;
+    setTimeout(() => { location.href = a.href; }, 700);
+  };
+})();
+"""
+
+
 def download_buttons(job: dict) -> str:
     base = f"/jobs/{job['id']}/files/"
     have = set(job["files"])
@@ -1613,6 +1741,8 @@ def download_buttons(job: dict) -> str:
     if "report.html" in have:
         out.append(f"<a class=iconbtn href='{base}report.html' target=_blank title='Open the report on its own'>"
                    f"{ICONS['open']}</a>")
+    out.append(share_menu(job))
+    out.append(hide_button(job))
     out.append(f"<button class='iconbtn danger' type=button id=del title='Delete this summary'>{ICONS['trash']}</button>")
     if job.get("elapsed"):
         out.insert(0, f"<span class=muted title='Time to produce this summary'>{job['elapsed']} s</span>")
@@ -1638,7 +1768,7 @@ async def job_page(request: Request):
                         "<script>document.getElementById('del').onclick = async () => {"
                         "if (!confirm('Delete this summary and its files?')) return;"
                         f"const r = await fetch('/api/jobs/{jid}', {{method: 'DELETE'}}); if (r.ok) location.href = '/';}};"
-                        "</script>", current=jid, status="done", top_left=crumb, top_right=download_buttons(job))
+                        f"{SHARE_JS}</script>", current=jid, status="done", top_left=crumb, top_right=download_buttons(job))
     return app_page(job["title"], f"""<div class=page><div id=head><h1 id=title>{html.escape(str(job['title']))}</h1><p class=muted>{src_html}{at}</p></div>
 <div class=card id=status><b id=stage>{html.escape(job['stage'])}</b> <span id=detail class=muted></span>
 <progress id=prog max=1 value="{job['progress']}"></progress><p id=err class=bad></p>
@@ -1698,7 +1828,7 @@ const del = async () => {{
 }};
 document.getElementById('del').onclick = del;
 poll();
-</script></div>""", current=jid, status=job["status"], top_left=crumb)
+</script></div>""", current=jid, status=job["status"], top_left=crumb, top_right=hide_button(job))
 
 
 CONTENT_TYPES = {".md": "text/markdown; charset=utf-8", ".json": "application/json", ".pdf": "application/pdf",
@@ -1748,6 +1878,7 @@ app = Starlette(
         Route("/api/jobs/{id}", api_job, methods=["GET", "DELETE"]),
         Route("/api/jobs/{id}/upload", api_job_upload, methods=["POST"]),
         Route("/api/jobs/{id}/retry", api_retry, methods=["POST"]),
+        Route("/api/jobs/{id}/hide", api_hide, methods=["POST"]),
         Route("/jobs/{id}", job_page),
         Route("/jobs/{id}/files/{path:path}", job_file),
     ],
