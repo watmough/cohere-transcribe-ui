@@ -1225,6 +1225,9 @@ const m=[...document.querySelectorAll('video,audio')];const v=m.find(e=>!e.pause
 const h=/^https?:/.test(location.href);const d={t:document.title};if(h)d.u=location.href;if(s)d.s=s;
 if(v){d.m='video';d.at=Math.floor(v.currentTime);const c=v.currentSrc||v.src||'';if(/^https?:/.test(c))d.src=c}
 else d.m='page';
+if(v&&/(^|\\.)(x|twitter)\\.com$/.test(location.hostname)){const a=v.closest('article');
+const l=a&&([...a.querySelectorAll('a[href*="/status/"]')].find(e=>e.querySelector('time'))||a.querySelector('a[href*="/status/"]'));
+if(l)d.u=l.href.replace(/\\/(analytics|photo\\/\\d+|video\\/\\d+)$/,'')}
 if(!h){if(d.src)d.u=d.src;else if(!s)d.m='upload'}
 const w=window.open(O+'/submit#'+encodeURIComponent(JSON.stringify(d)),'_blank');
 if(!w)alert('Allow pop-ups for this site to use Summarize.')})()""" % json.dumps(origin)
@@ -1239,7 +1242,8 @@ onclick="alert('Drag this to your bookmarks bar, then click it on any page you w
 <details><summary class=muted>How it works and how to install it</summary><div class=card>
 <p>It sends this server, <code>{html.escape(origin)}</code>: the <b>selected text</b> if you've
 selected some, otherwise the <b>video or audio that's playing</b> (with its page URL and position),
-otherwise the <b>page URL</b>. A new tab shows progress and then links to the Markdown, JSON and PDF.
+otherwise the <b>page URL</b>. On X (Twitter) it sends the post the playing video belongs to, so it
+works from the timeline too; a link from <i>Copy video address</i> can also be pasted into the form. A new tab shows progress and then links to the Markdown, JSON and PDF.
 On a page with no web address the server can open (a local file, for example) it opens an upload page
 instead.</p>
 <h3>Installing it</h3>
